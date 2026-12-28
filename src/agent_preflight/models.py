@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
-TOOL_VERSION = "0.5.10"
+TOOL_VERSION = "0.6.0"
 
 
 class Severity(str, Enum):

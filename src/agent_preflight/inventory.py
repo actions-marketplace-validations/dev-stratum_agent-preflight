@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Iterable
 
 from agent_preflight.clike_lexer import tokenize_clike
+from agent_preflight.harness_scanner import detect_harness_name, is_harness_target
 from agent_preflight.manifest_scanner import is_manifest_target
 from agent_preflight.rules import (
     RETIRED_API_ENDPOINTS,
@@ -90,6 +91,7 @@ class InventoryReport:
     endpoints: list[dict[str, object]] = field(default_factory=list)
     mcp_servers: list[McpServerEntry] = field(default_factory=list)
     agent_skills: list[str] = field(default_factory=list)
+    agent_harnesses: list[str] = field(default_factory=list)
     earliest_breakage: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
@@ -100,6 +102,7 @@ class InventoryReport:
             "endpoints": self.endpoints,
             "mcp_servers": [item.to_dict() for item in self.mcp_servers],
             "agent_skills": self.agent_skills,
+            "agent_harnesses": self.agent_harnesses,
         }
 
 
@@ -163,6 +166,7 @@ def build_inventory(
     endpoint_locs: dict[str, set[str]] = {}
     mcp_entries: list[McpServerEntry] = []
     skills: list[str] = []
+    harnesses: set[str] = set()
 
     def record_model(raw_val: str, rel_file: str, line_no: int) -> None:
         cleaned = raw_val.strip()
@@ -177,6 +181,11 @@ def build_inventory(
 
     for abs_item in files_list:
         rel_file = _rel_label(abs_item, root_dir)
+        h_name = detect_harness_name(abs_item)
+        if h_name is not None:
+            harnesses.add(h_name)
+        if is_harness_target(abs_item) and abs_item.suffix.lower() in ('.md', '.mdc'):
+            skills.append(rel_file)
         try:
             raw_src = abs_item.read_text(encoding="utf-8", errors="ignore")
         except OSError:
@@ -304,7 +313,8 @@ def build_inventory(
         models=model_rows,
         endpoints=endpoint_rows,
         mcp_servers=mcp_entries,
-        agent_skills=sorted(skills),
+        agent_skills=sorted(set(skills)),
+        agent_harnesses=sorted(harnesses),
         earliest_breakage=earliest_break,
     )
 
@@ -315,6 +325,7 @@ def format_inventory_markdown(inv: InventoryReport) -> str:
         "# AI-BOM Inventory (agent-preflight)",
         "",
         f"Scanned **{inv.files_scanned}** file(s).",
+        f"**Detected harnesses:** {', '.join(inv.agent_harnesses)}" if inv.agent_harnesses else "**Detected harnesses:** none",
     ]
     if inv.earliest_breakage is not None:
         target_name = inv.earliest_breakage.get("model_id") or inv.earliest_breakage.get("endpoint")

@@ -13,7 +13,7 @@ This repository hosts `agent-preflight`, a zero-dependency, offline Python 3.10+
 
 ## Architecture Overview
 
-- `src/agent_preflight/` — Core Python 3.10+ engine (25 rules `APF001`–`APF308`): `models.py`, `rules.py`, `owasp_asi.py`, `attack_chains.py`, `cyclonedx.py`, `structured_data.py`, `clike_lexer.py`, `import_graph.py`, `py_scanner.py`, `polyglot_scanner.py`, `extra_lang_scanner.py`, `manifest_scanner.py`, `agent_lock.py`, `report_diff.py`, `codemod.py`, `inventory.py`, `mcp_audit.py`, `html_report.py`, `sarif.py`, `stream_gate.py`, `js_scanner.py`, and `cli.py`.
+- `src/agent_preflight/` — Core Python 3.10+ engine (25 rules `APF001`–`APF308`): `models.py`, `rules.py`, `owasp_asi.py`, `attack_chains.py`, `cyclonedx.py`, `structured_data.py`, `clike_lexer.py`, `import_graph.py`, `py_scanner.py`, `polyglot_scanner.py`, `extra_lang_scanner.py`, `manifest_scanner.py`, `harness_scanner.py` (13 coding-agent harnesses), `agent_lock.py`, `report_diff.py`, `codemod.py`, `inventory.py`, `mcp_audit.py`, `html_report.py`, `sarif.py`, `stream_gate.py`, `js_scanner.py`, and `cli.py`.
 - `sdks/typescript/` — Zero-dep erasable TypeScript `StreamToolCallGate` & `McpToolFirewall` (`node --test`).
 - `sdks/go/` — Zero-dep Go `StreamToolCallGate` & `McpToolFirewall` (`go vet` + `go test`).
 - `sdks/rust/` — Zero-dep Rust FIPS 180-4 SHA-256 / HMAC-SHA256, `StreamToolCallGate`, & `McpToolFirewall` (`cargo test --offline`).

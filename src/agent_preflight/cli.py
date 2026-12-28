@@ -26,6 +26,7 @@ from agent_preflight.extra_lang_scanner import is_extra_lang_target, scan_extra_
 from agent_preflight.html_report import render_html_report
 from agent_preflight.import_graph import ProjectSymbolGraph
 from agent_preflight.inventory import InventoryReport, build_inventory, format_inventory_markdown
+from agent_preflight.harness_scanner import SUPPORTED_HARNESSES, is_harness_target, scan_harness_source
 from agent_preflight.manifest_scanner import is_manifest_target, scan_manifest_source, scan_mcp_dependency_manifest
 from agent_preflight.mcp_audit import audit_mcp_snapshots, format_mcp_audit_markdown
 from agent_preflight.models import TOOL_VERSION, Category, Finding, ScanReport, Severity
@@ -114,7 +115,7 @@ def _is_scannable_file(target_file: Path) -> bool:
         return True
     if is_extra_lang_target(target_file):
         return True
-    if target_file.name.lower() == "package.json":
+    if target_file.name.lower() == "package.json" or is_harness_target(target_file):
         return True
     return is_manifest_target(target_file)
 
@@ -294,6 +295,8 @@ def _execute_scan(
             file_findings = scan_extra_language_source(raw_src, file_label, extra_retirements=custom_retirements)
         elif tgt.name.lower() == "package.json":
             file_findings = scan_mcp_dependency_manifest(raw_src, file_label)
+        elif is_harness_target(tgt):
+            file_findings = scan_harness_source(raw_src, file_label, extra_retirements=custom_retirements)
         elif is_manifest_target(tgt):
             file_findings = scan_manifest_source(raw_src, file_label)
 
@@ -562,6 +565,7 @@ def _run_doctor_cli(raw_args: Sequence[str]) -> int:
         "python_supported": py_ok,
         "py_typed_lf_ok": py_typed_ok,
         "rules_count": len(RULES),
+        "supported_harnesses_count": len(SUPPORTED_HARNESSES),
         "tracked_retirements": len(MODEL_RETIREMENTS),
         "codex_csv_schema_ok": not csv_errs,
         "codex_json_schema_ok": not json_errs,

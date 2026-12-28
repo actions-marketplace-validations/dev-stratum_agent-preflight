@@ -2,6 +2,19 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.6.0] - 2026-12-28
+
+### Added
+- **Full 13-harness security & migration coverage (`harness_scanner.py`)**:
+  - **Gemini CLI / Antigravity CLI** (`.gemini/settings.json`, `GEMINI.md`, `.gemini/skills/**/*.md`): flags disabled `tools.sandbox`, `autoAccept: true`, `security.folderTrust.enabled: false`, `telemetry.logPrompts: true`, MCP configs, and hidden instruction attacks.
+  - **OpenCode** (`opencode.json`): flags `permission."*" = "allow"` (overrides default `.env` deny rules), wildcard `bash` allow, `external_directory: "allow"`, and retired `provider/model` IDs.
+  - **Continue** (`.continue/config.yaml`, `.continue/mcpServers/*`, `.continue/rules/*.md`): handles Continue's array-form `mcpServers` (incl. `CVE-2026-160880`, unpinned `npx`/`uvx`, `http://`, deprecated SSE) and retired `models[].model` IDs.
+  - **Aider** (`.aider.conf.yml`, `CONVENTIONS.md`): flags `yes-always: true` and retired `model` / `weak-model` / `editor-model` IDs.
+  - **Roo Code / Kilo Code** (`.roomodes`, `.roorules`, `.roo/mcp.json`): flags unrestricted `command` tool groups in `customModes`, hidden instruction attacks, and MCP configs.
+  - **GitHub Copilot, Windsurf / Devin Desktop, and Cline rules** (`.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `.windsurfrules`, `.windsurf/rules/*.md`, `.devin/rules/*.md`, `.clinerules`, `.clinerules/*.md`).
+- **Harness inventory & lockfile integration**: Added `agent_harnesses` to `inventory` (JSON + Markdown), `supported_harnesses_count: 13` to `doctor`, and automatic lockfile coverage (`lock`/`verify-lock`) across all new harness files.
+- Added comprehensive tests in `tests/test_v060_harnesses.py`.
+
 ## [0.5.10] - 2026-12-28
 
 ### Fixed

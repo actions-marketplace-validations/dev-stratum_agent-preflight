@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
+from agent_preflight.harness_scanner import is_harness_target
 from agent_preflight.manifest_scanner import is_manifest_target
 
 DEFAULT_LOCKFILE_NAME = ".agent-preflight.lock.json"
@@ -40,7 +41,7 @@ def _sha256_file(abs_item: Path) -> str:
 
 def is_lockable_agent_file(abs_item: Path) -> bool:
     """Return True if abs_item belongs in the agent/skill/MCP integrity lockfile."""
-    if is_manifest_target(abs_item):
+    if is_manifest_target(abs_item) or is_harness_target(abs_item):
         return True
     posix_low = abs_item.as_posix().lower()
     if any(seg in posix_low for seg in ("/skills/", "/.agents/skills/", "/.claude/skills/")):

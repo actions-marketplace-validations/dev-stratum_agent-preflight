@@ -19,6 +19,7 @@ from agent_preflight.attack_chains import (
 from agent_preflight.codemod import CodemodPatch, run_codemods, transform_source
 from agent_preflight.cyclonedx import build_cyclonedx_aibom, validate_cyclonedx_aibom
 from agent_preflight.extra_lang_scanner import is_extra_lang_target, scan_extra_language_source
+from agent_preflight.harness_scanner import SUPPORTED_HARNESSES, detect_harness_name, is_harness_target, scan_harness_source
 from agent_preflight.html_report import render_html_report
 from agent_preflight.import_graph import ProjectSymbolGraph
 from agent_preflight.inventory import (
@@ -141,6 +142,7 @@ __all__ = [
     "SAFE_AUTO_MODEL_MIGRATIONS",
     "SARIF_SCHEMA_URL",
     "SARIF_VERSION",
+    "SUPPORTED_HARNESSES",
     "ScanReport",
     "Severity",
     "StreamGateResult",
@@ -163,6 +165,7 @@ __all__ = [
     "check_deleted_deny_rules",
     "compute_asi_posture",
     "correlate_attack_chains",
+    "detect_harness_name",
     "diff_scan_reports",
     "extract_finetune_base_model",
     "format_asi_markdown",
@@ -177,6 +180,7 @@ __all__ = [
     "is_always_on_thinking_claude",
     "is_anthropic_model",
     "is_extra_lang_target",
+    "is_harness_target",
     "is_manifest_target",
     "is_lockable_agent_file",
     "map_rule_to_asi",
@@ -187,6 +191,7 @@ __all__ = [
     "run_codemods",
     "sarif_to_json",
     "scan_extra_language_source",
+    "scan_harness_source",
     "scan_manifest_source",
     "scan_mcp_dependency_manifest",
     "transform_source",
