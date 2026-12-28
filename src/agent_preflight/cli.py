@@ -26,7 +26,7 @@ from agent_preflight.extra_lang_scanner import is_extra_lang_target, scan_extra_
 from agent_preflight.html_report import render_html_report
 from agent_preflight.import_graph import ProjectSymbolGraph
 from agent_preflight.inventory import InventoryReport, build_inventory, format_inventory_markdown
-from agent_preflight.manifest_scanner import is_manifest_target, scan_manifest_source
+from agent_preflight.manifest_scanner import is_manifest_target, scan_manifest_source, scan_mcp_dependency_manifest
 from agent_preflight.mcp_audit import audit_mcp_snapshots, format_mcp_audit_markdown
 from agent_preflight.models import TOOL_VERSION, Category, Finding, ScanReport, Severity
 from agent_preflight.owasp_asi import AsiPosture, compute_asi_posture, format_asi_markdown, map_rule_to_asi
@@ -113,6 +113,8 @@ def _is_scannable_file(target_file: Path) -> bool:
     if ext in _PY_EXTS or ext in _JS_EXTS or ext in _GO_EXTS or ext in _RS_EXTS:
         return True
     if is_extra_lang_target(target_file):
+        return True
+    if target_file.name.lower() == "package.json":
         return True
     return is_manifest_target(target_file)
 
@@ -290,6 +292,8 @@ def _execute_scan(
             file_findings, file_suppressed = scan_clike_source(raw_src, file_label, lang="rs", initial_str_vars=str_vars, initial_num_vars=num_vars, callee_summaries=callee_sums, extra_retirements=custom_retirements)
         elif is_extra_lang_target(tgt):
             file_findings = scan_extra_language_source(raw_src, file_label, extra_retirements=custom_retirements)
+        elif tgt.name.lower() == "package.json":
+            file_findings = scan_mcp_dependency_manifest(raw_src, file_label)
         elif is_manifest_target(tgt):
             file_findings = scan_manifest_source(raw_src, file_label)
 

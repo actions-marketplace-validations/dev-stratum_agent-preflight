@@ -44,6 +44,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 _HIDDEN_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 _NON_LOOPBACK_HTTP_RE = re.compile(r"(?i)^http://(?!localhost\b|127\.0\.0\.1\b|\[::1\])")
+_REPORT_ENDPOINT_HINTS: tuple[str, ...] = ("organizations/usage_report", "organizations/cost_report")
 
 
 @dataclass(frozen=True)
@@ -332,6 +333,8 @@ def scan_clike_source(
                 emit("APF306", Severity.WARNING, Category.SECURITY, f"Deprecated MCP RPC '{sval.strip()}': {mcp_msg}", tok.line, mcp_msg, col=tok.col, cwe="CWE-345")
             if not prev_is_cmp and sval.strip().lower() == "thinking_delta" and ("claude-opus-5-6" in raw_low or "claude-sonnet-5-6" in raw_low):
                 emit("APF009", Severity.NOTE, Category.MIGRATION, "Thinking summaries no longer stream on Claude Opus 5.6 / Sonnet 5.6 (empty thinking_delta keepalives arrive ~1/sec; full summary arrives at block end).", tok.line, "Reset idle timeouts on any event and opt into beta display='titles' for live progress.", col=tok.col)
+            if not prev_is_cmp and any(ep_tok in sval.lower() for ep_tok in _REPORT_ENDPOINT_HINTS) and ("api.anthropic.com" in raw_low or "anthropic" in raw_low):
+                emit("APF009", Severity.NOTE, Category.MIGRATION, "Claude Enterprise usage/cost reports can return null for model, product, and context_window (since Nov 1, 2026 UTC).", tok.line, "Handle null values safely and refresh saved Nov/Dec 2026 report rows.", col=tok.col)
             if not prev_is_cmp and sval.strip().lower() == "x-api-key" and ("api.anthropic.com" in raw_low or "claude-" in raw_low):
                 emit("APF009", Severity.NOTE, Category.MIGRATION, "Anthropic API 2026-10-21 SDK majors send Authorization: Bearer instead of X-Api-Key.", tok.line, "Confirm compatibility with Authorization: Bearer when upgrading to SDK 2.0 / 2026-10-21.", col=tok.col)
             if not prev_is_cmp and sval.strip().lower() == "mcp-session-id":

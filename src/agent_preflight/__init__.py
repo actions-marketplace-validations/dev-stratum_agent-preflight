@@ -28,6 +28,12 @@ from agent_preflight.inventory import (
     build_inventory,
     format_inventory_markdown,
 )
+from agent_preflight.manifest_scanner import (
+    check_vulnerable_mcp_ts_sdk,
+    is_manifest_target,
+    scan_manifest_source,
+    scan_mcp_dependency_manifest,
+)
 from agent_preflight.mcp_audit import (
     McpAuditReport,
     audit_mcp_snapshots,
@@ -153,6 +159,7 @@ __all__ = [
     "build_inventory",
     "build_lockfile",
     "build_sarif_report",
+    "check_vulnerable_mcp_ts_sdk",
     "check_deleted_deny_rules",
     "compute_asi_posture",
     "correlate_attack_chains",
@@ -170,6 +177,7 @@ __all__ = [
     "is_always_on_thinking_claude",
     "is_anthropic_model",
     "is_extra_lang_target",
+    "is_manifest_target",
     "is_lockable_agent_file",
     "map_rule_to_asi",
     "parse_toml",
@@ -179,6 +187,8 @@ __all__ = [
     "run_codemods",
     "sarif_to_json",
     "scan_extra_language_source",
+    "scan_manifest_source",
+    "scan_mcp_dependency_manifest",
     "transform_source",
     "validate_codex_csv",
     "validate_codex_findings_json",

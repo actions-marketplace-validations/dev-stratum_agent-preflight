@@ -2,6 +2,14 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.5.9] - 2026-12-28
+
+### Added
+- **`CVE-2026-160880` (CVSS 8.7) detection (`APF306`)**: Flags vulnerable `@modelcontextprotocol/sdk` versions (`1.10.0 <= v < 1.30.1` and `2.0.0 <= v < 2.1.0`, unbounded Streamable HTTP POST/JSON-RPC batch DoS) in `package.json` (`dependencies`/`devDependencies`, without altering lockfile scope) and pinned MCP server launchers.
+- **Batch DoS cap in `StreamToolCallGate` (`stream_gate.py`)**: Added backward-compatible `max_tool_calls: int = 64` guard alongside `max_buffer_bytes` in Python.
+- **Anthropic Dec 22 analytics breaking-change note (`APF009`, Python + TS/JS)**: Notes nullable `model`/`product`/`context_window` fields when `/organizations/usage_report` or `/organizations/cost_report` is referenced in Anthropic-scoped code (also noting Claude Code experimental advisor sunset Jan 5, 2027 and auto mode changes Feb 16, 2027).
+- Added regression tests in `tests/test_v059_cve_and_guards.py`.
+
 ## [0.5.8] - 2026-12-24
 
 ### Changed

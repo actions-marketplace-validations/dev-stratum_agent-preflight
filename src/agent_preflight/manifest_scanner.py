@@ -61,6 +61,7 @@ _SHA_PIN_RE = re.compile(r"@[a-fA-F0-9]{40}$")
 _TRUSTED_GHA_PREFIXES: tuple[str, ...] = ("actions/", "github/", "dev-stratum/", "./", "docker://")
 _MUTABLE_REF_RE = re.compile(r"@(?:main|master|head|latest|trunk|dev)$", re.IGNORECASE)
 _ENV_VAR_REF_RE = re.compile(r"^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$")
+_MCP_SEMVER_RE = re.compile(r"^([~^=v\s]*)(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9.-]+)?$")
 
 
 def is_manifest_target(abs_file: Path) -> bool:
@@ -290,6 +291,23 @@ def _scan_mcp_server_entry(
                     confidence="high",
                     reachability="config",
                 ))
+            elif pkg_candidate.lower().startswith("@modelcontextprotocol/sdk@"):
+                ver_part = pkg_candidate.rsplit("@", 1)[1]
+                is_vuln, is_range = check_vulnerable_mcp_ts_sdk(ver_part)
+                if is_vuln:
+                    out.append(Finding(
+                        rule_id="APF306",
+                        severity=Severity.WARNING if is_range else Severity.ERROR,
+                        category=Category.SECURITY,
+                        message=f"CVE-2026-160880 (CVSS 8.7): MCP server '{srv_name}' uses vulnerable @modelcontextprotocol/sdk@{ver_part} (unbounded Streamable HTTP POST/batch DoS).",
+                        file_path=file_label,
+                        line=_line_of_substr(raw_lines, pkg_candidate, base_line),
+                        snippet=pkg_candidate[:120],
+                        remediation="Upgrade @modelcontextprotocol/sdk to >=1.30.1 (1.x) or >=2.1.0 (2.x).",
+                        cwe_id="CWE-770",
+                        confidence="high",
+                        reachability="config",
+                    ))
 
     if cmd_leaf in _SHELL_WRAPPERS and any(flag in args_list for flag in ("-c", "/c", "-Command", "-command")):
         out.append(Finding(
@@ -460,6 +478,56 @@ def _scan_mcp_server_entry(
                 reachability="config",
             ))
 
+    return out
+
+
+def check_vulnerable_mcp_ts_sdk(raw_spec: str) -> tuple[bool, bool]:
+    """Return (is_vulnerable, is_caret_or_tilde_range) for CVE-2026-160880."""
+    hit = _MCP_SEMVER_RE.match(raw_spec.strip())
+    if hit is None:
+        return (False, False)
+    prefix = hit.group(1) or ""
+    ver = (int(hit.group(2)), int(hit.group(3)), int(hit.group(4)))
+    is_range = ("^" in prefix) or ("~" in prefix)
+    vuln_v1 = (1, 10, 0) <= ver < (1, 30, 1)
+    vuln_v2 = (2, 0, 0) <= ver < (2, 1, 0)
+    return (vuln_v1 or vuln_v2, is_range)
+
+
+def scan_mcp_dependency_manifest(raw_src: str, file_label: str) -> list[Finding]:
+    """Check package.json dependencies for CVE-2026-160880 without widening lockfile scope."""
+    out: list[Finding] = []
+    try:
+        parsed = json.loads(raw_src)
+    except json.JSONDecodeError:
+        return out
+    if not isinstance(parsed, dict):
+        return out
+    raw_lines = raw_src.splitlines()
+    for section_key in ("dependencies", "devDependencies", "optionalDependencies"):
+        sec_obj = parsed.get(section_key)
+        if not isinstance(sec_obj, dict):
+            continue
+        spec_val = sec_obj.get("@modelcontextprotocol/sdk")
+        if not isinstance(spec_val, str):
+            continue
+        is_vuln, is_range = check_vulnerable_mcp_ts_sdk(spec_val)
+        if is_vuln:
+            sev = Severity.WARNING if is_range else Severity.ERROR
+            qual = "allows vulnerable build" if is_range else "pins vulnerable build"
+            out.append(Finding(
+                rule_id="APF306",
+                severity=sev,
+                category=Category.SECURITY,
+                message=f"CVE-2026-160880 (CVSS 8.7): @modelcontextprotocol/sdk {spec_val!r} in {section_key} {qual} (unbounded Streamable HTTP POST/batch DoS).",
+                file_path=file_label,
+                line=_line_of_substr(raw_lines, "@modelcontextprotocol/sdk", 1),
+                snippet=f'"@modelcontextprotocol/sdk": "{spec_val}"'[:120],
+                remediation="Upgrade @modelcontextprotocol/sdk to >=1.30.1 (1.x) or >=2.1.0 (2.x).",
+                cwe_id="CWE-770",
+                confidence="high",
+                reachability="config",
+            ))
     return out
 
 

@@ -71,8 +71,9 @@ class _DraftBuffer:
 class StreamToolCallGate:
     """Buffers OpenAI Chat/Responses, Anthropic, or MCP stream events and fails closed."""
 
-    def __init__(self, max_buffer_bytes: int = 1_048_576) -> None:
+    def __init__(self, max_buffer_bytes: int = 1_048_576, max_tool_calls: int = 64) -> None:
         self._max_bytes = max_buffer_bytes
+        self._max_tool_calls = max_tool_calls
         self._buffers: dict[str, _DraftBuffer] = {}
         self._order: list[str] = []
         self._seen_terminal = False
@@ -82,6 +83,8 @@ class StreamToolCallGate:
     def _slot(self, key: str) -> _DraftBuffer:
         buf = self._buffers.get(key)
         if buf is None:
+            if len(self._buffers) >= self._max_tool_calls:
+                raise StreamTruncationError("Streamed tool-call batch exceeded max_tool_calls limit.")
             buf = _DraftBuffer(call_id=key)
             self._buffers[key] = buf
             self._order.append(key)
