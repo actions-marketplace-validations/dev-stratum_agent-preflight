@@ -1,5 +1,5 @@
-name: "agent-preflight"
-description: "Zero-dependency AI/MCP security, OWASP ASI01-ASI10 posture, attack-chain, CycloneDX 1.6 AI-BOM, lockfile, and migration verification gate."
+name: "Agent Preflight Security Gate"
+description: "Zero-dependency AI/MCP security, OWASP ASI posture, attack chains, CycloneDX AI-BOM, lockfile & LLM migration gate."
 author: "dev-stratum"
 branding:
   icon: "shield"

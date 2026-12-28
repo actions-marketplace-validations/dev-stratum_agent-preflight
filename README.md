@@ -22,7 +22,7 @@ Runs 100% offline on the Python 3.10+ standard library, with matching zero-depen
 ## Quickstart
 
 ```bash
-pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.5.9
+pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.5.10
 
 agent-preflight doctor                                     # Verify runtime, rules, parity & schemas
 agent-preflight posture --format markdown .                # OWASP ASI01-ASI10 score + attack chains
@@ -60,7 +60,7 @@ See [`sdks/README.md`](sdks/README.md) for usage and test commands. All 4 runtim
 ## GitHub Action & Codex Security Interoperability
 
 ```yaml
-- uses: dev-stratum/agent-preflight@v0.5.9
+- uses: dev-stratum/agent-preflight@v0.5.10
   with:
     paths: "."
     format: "sarif"
@@ -132,7 +132,7 @@ agent-preflight doctor
 ```yaml
 repos:
   - repo: https://github.com/dev-stratum/agent-preflight
-    rev: v0.5.9
+    rev: v0.5.10
     hooks:
       - id: agent-preflight
 ```

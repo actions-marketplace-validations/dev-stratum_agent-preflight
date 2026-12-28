@@ -2,6 +2,13 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.5.10] - 2026-12-28
+
+### Fixed
+- Updated `action.yml` `name` to `"Agent Preflight Security Gate"` (unique Marketplace name) and shortened `description` to 115 characters (under GitHub Marketplace's 125-character limit).
+- Removed hardcoded `0.5.9` version literal from `tests/test_v059_cve_and_guards.py`.
+- Added `tests/test_v0510_marketplace.py` verifying Marketplace metadata constraints.
+
 ## [0.5.9] - 2026-12-28
 
 ### Added

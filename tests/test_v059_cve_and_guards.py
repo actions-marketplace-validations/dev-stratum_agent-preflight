@@ -21,7 +21,7 @@ DEC_28_2026 = date(2026, 12, 28)
 
 
 def test_cve_2026_160880_semver_bounds_and_manifests(tmp_path: Path) -> None:
-    assert TOOL_VERSION == "0.5.9"
+    assert isinstance(TOOL_VERSION, str) and TOOL_VERSION.count(".") == 2
     for bad in ("1.10.0", "1.30.0", "^1.29.0", "~1.30.0", "2.0.0", "2.0.9"):
         vuln, _is_range = check_vulnerable_mcp_ts_sdk(bad)
         assert vuln is True, f"Expected vulnerable: {bad}"
