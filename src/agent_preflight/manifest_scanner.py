@@ -540,6 +540,20 @@ MCP_PACKAGE_ADVISORIES: dict[str, tuple[str, str, tuple[tuple[tuple[int, int, in
         "Upgrade awslabs.aws-api-mcp-server to >=1.5.1.",
         "CWE-863",
     ),
+    "@pulumi/mcp-server": (
+        "CVE-2026-82515",
+        "Missing authentication in @pulumi/mcp-server (Dec 29, 2026)",
+        (((0, 1, 6), (0, 3, 0)),),
+        "Upgrade @pulumi/mcp-server to >=0.3.0.",
+        "CWE-306",
+    ),
+    "openclaw": (
+        "CVE-2026-161555",
+        "OpenShellFsBridge host .git/hooks access bypass (Dec 29, 2026)",
+        (((0, 0, 0), (2026, 12, 24)),),
+        "Upgrade openclaw past 2026.12.23.",
+        "CWE-284",
+    ),
 }
 
 

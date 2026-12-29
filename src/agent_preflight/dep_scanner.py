@@ -44,6 +44,40 @@ PYTHON_MCP_ADVISORIES: dict[str, list[AdvisorySpec]] = {
             "CWE-22",
         ),
     ],
+    "fastmcp": [
+        (
+            "CVE-2026-32871",
+            "Critical SSRF/path traversal in OpenAPIProvider",
+            (((0, 0, 0), (3, 2, 0)),),
+            "Upgrade fastmcp to >=3.2.0 (3.4.17 on 3.x line, 4.2.11+ on 4.x line).",
+            "CWE-918",
+        ),
+        (
+            "CVE-2026-156830",
+            "Function metadata enabled authorization flaw",
+            (((4, 0, 0), (4, 2, 8)),),
+            "Upgrade fastmcp to >=4.2.8 (4.2.11+ recommended).",
+            "CWE-269",
+        ),
+    ],
+    "mcp-atlassian": [
+        (
+            "CVE-2026-27825",
+            "CVSS 9.1 critical arbitrary file write/RCE (and CVE-2026-27826 SSRF)",
+            (((0, 0, 0), (0, 17, 0)),),
+            "Upgrade mcp-atlassian to >=0.17.0 (>=0.22.0 recommended).",
+            "CWE-22",
+        ),
+    ],
+    "model-context-shell": [
+        (
+            "CVE-2026-160183",
+            "Unpatched allowlist bypass in free-shell MCP server",
+            (((0, 0, 0), (9999, 0, 0)),),
+            "Remove model-context-shell and replace with narrow, closed-parameter tools.",
+            "CWE-78",
+        ),
+    ],
 }
 
 
