@@ -6,139 +6,192 @@
 ![SARIF 2.1.0](https://img.shields.io/badge/SARIF-2.1.0-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-Zero-dependency security, migration, and runtime verification for AI and MCP codebases.
+Check model migrations, MCP configuration and agent code before a change ships. Runs offline on Python 3.10+.
 
-Runs 100% offline on the Python 3.10+ standard library, with matching zero-dependency runtime SDKs in TypeScript, Go, and Rust. No telemetry, no outbound network imports in `src/`, and no third-party package registries.
+Start with `--format summary` to see which rules affect the most files. Use `--staged` to review a commit, or `inventory --fail-within 30` to give a team advance notice of model retirements. The CLI uses the standard library, makes no model calls and sends no telemetry.
 
 ## At a Glance
 
-| Area | Coverage |
-| :--- | :--- |
-| **Source languages** | Python, TypeScript/TSX/JavaScript, Go, Rust, Shell/Bash, Dockerfile, Java, C# |
-| **13 Agent Harnesses & CI** | Codex CLI, Claude Code, OpenCode (`permission` wildcards), Gemini CLI / Antigravity (`settings.json`, `GEMINI.md`), GitHub Copilot (`.github/copilot-instructions.md`), Cursor, Windsurf / Devin, Cline, Roo Code (`.roomodes`, `.roo/rules/*`), Aider (`.aider.conf.yml`), Continue (`config.yaml`/`config.json`, array `mcpServers`), Codex (`AGENTS.override.md`), VS Code, OpenClaw, MCP `2026-07-28`, and GitHub Actions YAML |
-| **Standards & exports** | SARIF 2.1.0, live `openai/codex-security` 13-col CSV & v1.0 JSON, CycloneDX 1.6 AI-BOM, OWASP Agentic Top 10 (2026) `ASI01`–`ASI10`, offline HTML, Markdown PR |
-| **Runtime guardrails** | `StreamToolCallGate` & `McpToolFirewall` across Python, TypeScript, Go, and Rust (see [`sdks/`](sdks/README.md)) |
+| Task | Command |
+| --- | --- |
+| Check the installation and bundled export formats | `agent-preflight doctor` |
+| Group findings by rule, severity and affected files | `agent-preflight --format summary .` |
+| Check the staged Git snapshot | `agent-preflight --staged .` |
+| Review production model and endpoint deadlines | `agent-preflight inventory --production-only --fail-within 30 .` |
+| Review OWASP ASI01–ASI10 and related findings | `agent-preflight posture --format markdown .` |
+| Check reviewed agent files for drift | `agent-preflight verify-lock .` |
+| Write seven local reports without failing on findings | `agent-preflight --bundle-out audit-bundle --fail-on none .` |
 
 ## Quickstart
 
-```bash
-pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.6.5
+Use a checkout of [v0.7.0](https://github.com/dev-stratum/agent-preflight/releases/tag/v0.7.0). From its root you can run the CLI without installing anything.
 
-agent-preflight doctor                                     # Verify runtime, rules, parity & schemas
-agent-preflight posture --format markdown .                # OWASP ASI01-ASI10 score + attack chains
-agent-preflight inventory --format cyclonedx .             # CycloneDX 1.6 AI-BOM
-agent-preflight --bundle-out audit-bundle --fail-on none . # All 7 offline audit artifacts
+```bash
+PYTHONPATH=src python -m agent_preflight doctor
+PYTHONPATH=src python -m agent_preflight --format summary .
 ```
+
+In PowerShell, set `$env:PYTHONPATH = "src"` and use `python -m agent_preflight`. For a reusable `agent-preflight` command, install from the checkout in an environment with setuptools 77 or newer available locally.
+
+```bash
+python -m pip install --no-index --no-build-isolation --no-deps .
+```
+
+Run the following commands from the project you want to review. Every CLI example also works with `python -m agent_preflight` in place of `agent-preflight`.
+
+## Review a change
+
+```bash
+agent-preflight --diff origin/main --format markdown-pr --max-findings 10 .
+agent-preflight --staged --format json .
+agent-preflight --format summary --only-rules APF001,APF004 .
+```
+
+- `--diff REF` compares tracked files in the working tree with a locally available revision. `--staged` reads blobs from the Git index, including files with further unstaged edits. Both keep unchanged imports in the selected paths as context and report changes on matching lines. Use `.` to include the whole project as context. The project policy and ignore files come from the working tree.
+- `--max-findings N` limits detail rows on stdout. Errors come first, with one example per rule at each severity before repeats. The gate, score, rule totals, Action outputs and sidecar files use the full result. The PR table shows at most 25 rows. JSON reports include `total_count`, `emitted_count`, `truncated_count` and `by_rule`.
+- Exit `0` means the chosen check passed. Exit `1` means a policy threshold, report regression or drift check failed. Exit `2` indicates a command, input or export error. For scans, `--fail-on` accepts `error` (default), `warning`, `note` and `none`. Input errors still fail with `none`.
+
+### Acknowledge existing findings
+
+```bash
+agent-preflight --write-baseline reviewed.json --fail-on none .
+agent-preflight --baseline reviewed.json --format summary .
+agent-preflight diff-reports before.json after.json --format markdown
+```
+
+Review the full scan before adopting a baseline. Schema 2.0 stores hashes, severity and occurrence counts. A second identical finding or a higher severity surfaces again. Older `fingerprints` lists remain readable, with one acknowledgement per entry and no original severity information. Regenerate from a reviewed scan to track escalations.
+
+`diff-reports` compares complete native `--format json` scans. It matches repeats one at a time, reports severity increases and rejects truncated reports. Keep the same paths, policy and reference date for a code-only comparison.
+
+### Configure noise controls
+
+The CLI discovers `.preflight.json` from the working directory up to the Git root. `--no-config` bypasses this file. Directory scans also honor simple ordered patterns in the root `.gitignore` and `.preflightignore`, including directory patterns and `!` overrides. Explicit files bypass ignore patterns. Configured and CLI exclusions are path fragments.
+
+```json
+{
+  "fail_on": "warning",
+  "exclude": ["generated/clients"],
+  "disable": [],
+  "custom_retirements": {
+    "team-model": {
+      "sunset": "2027-01-03",
+      "replacement": "team-next",
+      "note": "Move the review service first."
+    }
+  }
+}
+```
+
+In recognized test, example, mock, bench and fixture paths, the default scan filters `APF102`–`APF104`, `APF203`, `APF305` and non-CVE `APF306` results. `APF302` becomes a note. CVE matches keep their severity. JSON exposes counts under `path_filtered` and `path_downgraded`. Use `--strict-paths` for the production policy everywhere.
+
+Python and supported C-style languages accept suppressions in real line comments. An inline directive covers its own line. A standalone directive covers the next line. For example, `# preflight: ignore[APF001] owner=@platform expires=2027-01-14` remains valid through that date. An expired match returns as an error even with a baseline. Use `//` in TypeScript, Go or Rust.
+
+## Plan and preview migrations
+
+```bash
+agent-preflight inventory --reference-date 2026-12-29 --fail-within 5 .
+agent-preflight inventory --production-only --format cyclonedx .
+agent-preflight --fix-dry-run src
+agent-preflight --fix-dry-run --allow-model-migrations src
+```
+
+For a project using `team-model` with the policy above, January 3 is five days away on December 29. A five-day gate fails and a four-day gate passes. The window includes deadlines on its final day and all overdue items. Without `--fail-within`, inventory is informational. `--production-only` removes recognized non-production files from inventory. The default includes them.
+
+Scan, posture and inventory share `--reference-date YYYY-MM-DD`, defaulting to the UTC day. Inventory groups model and endpoint locations, lists MCP launchers and records agent instruction files. It reads supported Codex profiles, Claude settings, OpenCode, Aider and Continue configurations.
+
+Review the unified diff before using `--fix` on a clean working tree. Codemods operate on selected files and support specific Python, JavaScript/TypeScript and Go patterns. For example, a direct Responses request can migrate `max_tokens` to `max_output_tokens` without touching nearby Chat requests. Model replacements require `--allow-model-migrations`. Check behavior and rerun application tests after applying edits.
 
 ## What It Checks (25 Rules)
 
-| Range | OWASP ASI (2026) | Focus |
-| :--- | :--- | :--- |
-| `APF001`–`APF009` | `ASI02`, `ASI03`, `ASI04`, `ASI06`, `ASI08`, `ASI10` | Date-aware OpenAI (2025–2027: `dall-e-2`/`3`, `ft:` fine-tunes, `/v1/fine_tuning/jobs`, `/v1/audio/translations`, Jan 14 `gpt-4o`/`4.1`, Jan 20 audio/realtime batch, `gpt-6.3-astra` persistent reasoning + `clock` tool, `gpt-6.2-cyber`, `gpt-live-1.2`) and Anthropic (`claude-sonnet-4-5`, `claude-opus-4-5`, `claude-opus-5-6` / `claude-sonnet-5-6` always-on thinking, `between_tools` / `budget_tokens` 400s, `schema_enforcement_failed`, `thinking_delta` keepalives, `claude-haiku-5-5` 100K 5x cliff, stale `anthropic-beta` headers, API `2026-10-21`), GPT-6.2/6.3 uncached `instructions`, `ultrafast` doubling (`2027-03-01`), >272K context cliff, Agents SDK / `codex_tool` / `claude-agent-sdk` |
-| `APF101`–`APF104` | `ASI08`, `ASI09`, `ASI10` | Missing or unbounded HTTP timeouts, swallowed errors, non-abstract stubs, unbounded agent loops, Rust `.unwrap()`/`.expect()` outside `#[cfg(test)]` |
-| `APF201`–`APF204` | `ASI02`, `ASI05`, `ASI07` | Polyglot cross-file and intra-procedural taint (Python, TS/JS, Go, Rust) + Java/C# sinks for CWE-78, CWE-94/89, CWE-22, and CWE-918 with multi-file SARIF `codeFlows` |
-| `APF301`–`APF308` | `ASI01`–`ASI07`, `ASI09` | Unpinned `npx`/`uvx` MCP servers, hardcoded secrets, over-broad roots & shell wrappers, GitHub Actions `pull_request_target` / script injection / mutable refs, Skill prompt injection & hidden Unicode, MCP `2026-07-28` (removed RPCs, `Mcp-Session-Id`/SSE, DCR without CIMD, missing RFC 9207 `iss`, unverified `requestState`, token passthrough, NVD-verified npm & Python MCP CVEs (`package.json`, `requirements*.txt`, `pyproject.toml`)), coding-agent state & policy shield (`.claude/settings.local.json`, `sandbox.enabled: false`, `codex.toml` / `requirements.toml` `deny_read`, `CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1`, HTML comments, Unicode Tag `U+E0000`–`U+E007F`, frontmatter `allowed-tools`), and Skill scripts / Dockerfiles |
+| Rules | Review focus |
+| --- | --- |
+| `APF001`–`APF004` | OpenAI and Anthropic model and endpoint retirements, fine-tuned base models, tool support, reasoning options and request parameters |
+| `APF005`–`APF009` | History mutation, prompt caching, context budgets, agent execution bounds and Anthropic API changes |
+| `APF101`–`APF104` | Missing timeouts, discarded errors, placeholder implementations, unbounded loops and Rust panic sites |
+| `APF201`–`APF204` | Data flow into commands, evaluation or SQL, file paths and outbound requests |
+| `APF301`–`APF304` | MCP launcher pins, credentials, server exposure and GitHub Actions workflows |
+| `APF305`–`APF308` | Agent instructions, MCP protocol and dependency policies, harness settings, scripts and Dockerfiles |
 
-## Key Capabilities
+The [rule catalog](src/agent_preflight/rules.py) gives each ID a severity, confidence and description. Coverage varies by language. Python uses the AST. JavaScript, TypeScript/TSX, Go and Rust use a shared lexer. Additional checks cover shell, Dockerfiles, Java and C#. Dependency checks use bundled Python and npm MCP advisory tables for supported `requirements*.txt`, `pyproject.toml` and `package.json` declarations.
 
-- **Attack-chain correlation**: Links isolated findings across files into 5 compound exploit chains (`CHAIN-001`–`CHAIN-005`), covering hijack → shell → secret exfil, MCP rug pull → auth flaw → RCE, unbounded autonomy without `deny_read`, CI escalation, and the local-exec + egress + credential trifecta.
-- **OWASP Agentic Top 10 (2026) posture**: Maps all 25 rules to `ASI01`–`ASI10` with a deterministic 0–100 score and letter grade (`A`–`F`).
-- **CycloneDX 1.6 AI-BOM**: Generates reproducible, schema-validated `aibom.cdx.json` without reading secret values.
-- **7-artifact offline bundle**: `--bundle-out` writes `report.html` (zero-CDN, zero-script, XSS-escaped), `report.sarif`, `codex-findings.csv`, `codex-findings.json`, `ai-bom.md`, `aibom.cdx.json`, and `owasp-asi-scorecard.md`.
-- **Low-noise triage**: Expiring owner suppressions (`# preflight: ignore[APF001] owner=@team expires=2027-01-14`), early-return sanitizer narrowing, dict-unpack propagation, `.gitignore` + `.preflightignore`, default non-production path filtering (`--strict-paths` to enforce in tests/examples), `--only-rules`, `--max-findings`, hunk-level `--diff`/`--staged`, `--baseline`, and `diff-reports`.
-- **Integrity & migrations**: SHA-256 LF-normalized lockfiles (`lock`/`verify-lock`), `--verify-deny-diff`, multi-turn `audit-mcp` snapshot verifier, and span-accurate AST/token codemods (`--fix-dry-run` / `--fix`, opt-in `--allow-model-migrations`).
+The 13 harnesses are Aider, Claude Code, Cline, Codex, Continue, Cursor, Gemini CLI, GitHub Copilot, OpenClaw, OpenCode, Roo Code, VS Code and Windsurf.
 
-## Native Zero-Dependency Runtime SDKs
-
-See [`sdks/README.md`](sdks/README.md) for usage and test commands. All 4 runtimes implement **`StreamToolCallGate`** and **`McpToolFirewall`** (turn-by-turn delayed rug-pull pinning, prompt-poisoning and Unicode Tag `U+E0000`–`U+E007F` scanning, DLP, workspace containment, RFC 9207 `iss` validation, and HMAC-SHA256 state handles):
-
-- **Python**: `src/agent_preflight/stream_gate.py`
-- **TypeScript**: `sdks/typescript/` (strict erasable TS, `node --test`, zero npm deps)
-- **Go**: `sdks/go/` (pure Go stdlib, zero `require` lines, `go vet` + `go test`)
-- **Rust**: `sdks/rust/` (pure Rust stdlib with NIST/RFC-4231 verified FIPS 180-4 SHA-256 + HMAC-SHA256, zero crates.io deps, `cargo test --offline`)
-
-## GitHub Action & Codex Security Interoperability
-
-Published on GitHub Marketplace: https://github.com/marketplace/actions/agent-preflight-security-gate
-
-```yaml
-- uses: dev-stratum/agent-preflight@v0.6.5
-  with:
-    paths: "."
-    format: "sarif"
-    sarif-out: "agent-preflight.sarif"
-    html-out: "agent-preflight.html"
-    diff-ref: "origin/main"
-    fail-on: "error"
-
-- uses: github/codeql-action/upload-sarif@v4
-  if: ${{ !cancelled() }}
-  with:
-    sarif_file: "agent-preflight.sarif"
-```
+## Verify agent files and captured MCP metadata
 
 ```bash
-agent-preflight --format codex-csv --verify-codex-schema . > codex-findings.csv
-agent-preflight --format codex-json --verify-codex-schema . > codex-findings.json
-
-codex-security scan import codex-findings.csv
-codex-security scan import codex-findings.json --json
-codex-security publish scan --to cloud --csv codex-findings.csv --dry-run
-# External vendor evidence imports (publish findings) require CODEX_SECURITY_ENABLE_EXTERNAL_IMPORTS=1.
-
-npx @openai/codex-security import github
-```
-
-`openai/codex-security` 0.15.0 (plus `0.14+`'s `cs dependency alerts`) provides multi-pass patching, attack chains, dependency reachability, and OSV package-vulnerability matching alongside model-assisted security scans. `agent-preflight` complements it with deterministic, offline checks requiring zero model calls or API keys: OpenAI/Anthropic retirements, `ft:` fine-tunes, `requirements.toml` / `codex.toml` `deny_read`, `.claude/settings.local.json`, SHA-256 Skill lockfiles, MCP `2026-07-28`, OWASP `ASI01`–`ASI10`, attack chains, CycloneDX 1.6 AI-BOMs, and native runtime firewalls.
-
-## Common CLI Workflows
-
-```bash
-agent-preflight posture --format markdown .
-agent-preflight inventory --format cyclonedx . > aibom.cdx.json
-agent-preflight --bundle-out audit-bundle --fail-on none .
 agent-preflight lock .
 agent-preflight verify-lock .
 agent-preflight --verify-deny-diff origin/main .
-agent-preflight diff-reports old.json new.json --format markdown
 agent-preflight audit-mcp --format markdown turn1.json turn2.json
-agent-preflight --fix-dry-run src/
-agent-preflight doctor
 ```
 
-## Reference Integrations
+Run `lock` after reviewing your configuration. Commit `.agent-preflight.lock.json` and use `verify-lock` with the same scope in CI. The lock covers recognized settings, workflows, instructions and supported skill assets. It normalizes CRLF to LF before hashing. Verification lists added, removed and modified files. Review changes to both the files and the lock itself. The deny comparison also covers deletion of a Claude settings file.
 
-- `integrations/typescript/safe_agent_client.ts` — GPT-6.3 Responses API, leading `developer` message, Claude 5.5, abort timeout
-- `integrations/go/safe_mcp_gateway.go` — MCP `2026-07-28` OAuth `iss` validation, HMAC state handle, bounded `http.Client`
-- `integrations/rust/safe_tool_sandbox.rs` — Path canonicalization, bounded args, zero `.unwrap()`/`.expect()`
+Supply one complete, previously captured tool list per turn to `audit-mcp`. It accepts an array, `{"tools": [...]}` or a JSON-RPC `result.tools` object. Combine pages first. The first turn sets the reference for additions, removals and changes to descriptions or input schemas. The command never connects to an MCP server.
 
-## Verification & Benchmarks
+## Reports and GitHub Actions
 
-- **Offline tests**: `pytest -v` (zero network access, zero runtime dependencies).
-- **Strict typing**: `mypy --strict src` targeting Python 3.10 (CI matrix: Python 3.10–3.13 on Linux & Windows).
-- **Benchmark corpus**: `python benchmarks/evaluate.py --strict` checks 40 files across 8 languages, MCP configs, Agent Skills, `settings.local.json`, and GitHub Actions YAML (20 vulnerable + 20 clean hard negatives, including Python & TypeScript cross-file taint hops).
-- **Native SDK tests**: `sdk-tests` CI job runs `node --test` (TypeScript), `go vet` + `go test` (Go), and `cargo test --offline` (Rust).
-- **Dogfooding**: CI enforces 0 findings and 0 inline suppressions across `src/`, `integrations/`, `sdks/`, docs, and workflows.
-- **Release assets**: Tagged releases attach deterministic `aibom.cdx.json`, `owasp-asi-scorecard.md`, and `SHA256SUMS.txt`.
+```bash
+agent-preflight --format github --sarif-out report.sarif --html-out report.html .
+agent-preflight --format codex-json --verify-codex-schema --fail-on none .
+agent-preflight --format codex-csv --verify-codex-schema --fail-on none .
+agent-preflight posture --format markdown --fail-below 80 .
+```
 
-## Limitations & Non-Goals
+`--bundle-out audit-bundle` writes `report.html`, `report.sarif`, `codex-findings.csv`, `codex-findings.json`, `ai-bom.md`, `aibom.cdx.json` and `owasp-asi-scorecard.md`. The HTML report needs no scripts or external resources.
 
-- Static taint uses bounded AST and token summaries — not whole-program SSA, pointer alias analysis, or symbolic execution.
-- CycloneDX 1.6 validation checks structural invariants offline without querying external registries or vulnerability feeds.
-- Vendor retirement dates reflect point-in-time snapshots (updated through Dec 2026); layer org overrides via `.preflight.json`.
-- Runtime SDKs guard calls and metadata in-process; they do not replace OS-level sandboxes or network proxies.
-- Not published to PyPI, npm, or crates.io by design — install directly from GitHub tags or use the Composite Action.
+The offline export checks cover SARIF 2.1.0, CycloneDX 1.6 and the Codex Security 13-column CSV and v1.0 JSON formats. The repository uses `openai/codex-security` 0.15.0 as a compatibility reference. Run external tools such as `cs dependency alerts` separately. The CLI only writes local files. Review reports before sharing them. Paths, code excerpts, tool names and endpoint origins may identify your project.
 
-## Pre-commit Hook
+### Pull request example
+
+Use the [Agent Preflight Security Gate](https://github.com/marketplace/actions/agent-preflight-security-gate) with a locally available base ref. This example assumes pull requests targeting `main`.
+
+```yaml
+steps:
+  - uses: actions/checkout@v4
+    with:
+      fetch-depth: 0
+  - uses: dev-stratum/agent-preflight@v0.7.0
+    id: preflight
+    with:
+      paths: "."
+      diff-ref: "origin/main"
+      format: "github"
+      max-findings: "10"
+      sarif-out: "report.sarif"
+      fail-on: "error"
+```
+
+The scan outputs include `findings-count`, `error-count`, `warning-count`, `note-count`, `suppressed-count`, `files-scanned`, `owasp-asi-score` and `owasp-asi-grade`. Use `command: inventory` with `production-only` and `fail-within` for migration deadlines. See [action.yml](action.yml) for inputs and defaults.
+
+### Pre-commit Hook
 
 ```yaml
 repos:
   - repo: https://github.com/dev-stratum/agent-preflight
-    rev: v0.6.5
+    rev: v0.7.0
     hooks:
-      - id: agent-preflight
+      - id: agent-preflight-staged
 ```
+
+The `agent-preflight` hook remains available for filename-based checks.
+
+## Runtime SDKs
+
+[Python](src/agent_preflight/stream_gate.py), [TypeScript, Go and Rust](sdks/README.md) provide `StreamToolCallGate` and `McpToolFirewall`. Buffer calls until completion, check arguments against the application schema, pin reviewed tool definitions and inspect each invocation before dispatch. The [SDK guide](sdks/README.md) describes each adapter's input and validation boundaries. See also the [reference integrations](integrations/).
+
+## Verification & Benchmarks
+
+Run `pytest -v`, `mypy --strict src` and `python benchmarks/evaluate.py --strict`. The [benchmark](benchmarks/evaluate.py) scores 66 expected file/rule pairs across 22 positive and 22 clean fixtures, with additional checks for Python and TypeScript cross-file evidence. This measures the checked-in corpus only. See [CONTRIBUTING.md](CONTRIBUTING.md) for the CI checks and [CHANGELOG.md](CHANGELOG.md) for upgrade notes.
+
+## Limitations & Non-Goals
+
+- Static analysis approximates imports, control flow and values. Dynamic configuration and unsupported syntax can be missed. The TOML and YAML readers implement subsets of those formats.
+- Retirement dates, replacements and dependency advisories are versioned snapshots. Check current provider guidance and your resolved dependencies before acting. Custom retirement policy can override built-in dates.
+- The OWASP score is a project-specific prioritization measure. Correlated findings may belong to unrelated execution paths. Verify reachability before acting on a chain.
+- Export validation checks documented structural invariants offline. It cannot confirm acceptance by a remote importer.
+- Runtime guards run in-process. Applications remain responsible for authorization, schema validation, process isolation and network policy.
 
 ## License
 
-MIT — Copyright (c) 2026 dev-stratum.
+[MIT](LICENSE) © 2026 dev-stratum.

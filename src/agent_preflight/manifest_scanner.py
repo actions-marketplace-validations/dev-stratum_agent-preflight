@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from pathlib import Path
 
+from agent_preflight.model_settings import check_configured_models
 from agent_preflight.models import Category, Finding, Severity
 from agent_preflight.rules import has_unicode_tag_smuggling
 from agent_preflight.structured_data import parse_toml, parse_yaml_lite
@@ -163,7 +165,9 @@ def _collect_deny_read_values(node: object) -> list[str]:
     return found
 
 
-def _scan_claude_settings(raw_src: str, file_label: str) -> list[Finding]:
+def _scan_claude_settings(
+    raw_src: str, file_label: str, extra_retirements: dict[str, tuple[str, str, str]] | None, reference_date: date | None,
+) -> list[Finding]:
     out = _scan_secrets_in_text(raw_src, file_label)
     try:
         parsed = json.loads(raw_src)
@@ -172,6 +176,7 @@ def _scan_claude_settings(raw_src: str, file_label: str) -> list[Finding]:
     if not isinstance(parsed, dict):
         return out
     raw_lines = raw_src.splitlines()
+    out.extend(check_configured_models(parsed, raw_lines, file_label, extra_retirements, reference_date))
     env_map = parsed.get("env")
     if isinstance(env_map, dict):
         opt_out = env_map.get("CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR")
@@ -653,11 +658,18 @@ def _scan_mcp_yaml(raw_src: str, file_label: str) -> list[Finding]:
     return out
 
 
-def _scan_codex_toml(raw_src: str, file_label: str, *, is_requirements: bool = False) -> list[Finding]:
+def _scan_codex_toml(
+    raw_src: str, file_label: str, extra_retirements: dict[str, tuple[str, str, str]] | None, reference_date: date | None,
+    *, is_requirements: bool = False,
+) -> list[Finding]:
     out = _scan_secrets_in_text(raw_src, file_label)
     doc = parse_toml(raw_src)
     raw_lines = raw_src.splitlines()
 
+    if not is_requirements:
+        out.extend(check_configured_models(
+            doc.data, raw_lines, file_label, extra_retirements, reference_date, doc.lines,
+        ))
     sandbox_mode = doc.data.get("sandbox_mode")
     sandbox_low = sandbox_mode.strip().lower() if isinstance(sandbox_mode, str) else ""
     if sandbox_low == "danger-full-access":
@@ -978,18 +990,24 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
     return out
 
 
-def scan_manifest_source(raw_src: str, file_label: str) -> list[Finding]:
+def scan_manifest_source(
+    raw_src: str, file_label: str, *,
+    extra_retirements: dict[str, tuple[str, str, str]] | None = None,
+    reference_date: date | None = None,
+) -> list[Finding]:
     """Dispatch a manifest, coding-agent state, Codex TOML, skill, or workflow file."""
     posix_low = Path(file_label).as_posix().lower()
     low_name = Path(file_label).name.lower()
     if posix_low in (".claude/settings.json", ".claude/settings.local.json") or posix_low.endswith(
         ("/.claude/settings.json", "/.claude/settings.local.json")
     ):
-        return _scan_claude_settings(raw_src, file_label)
+        return _scan_claude_settings(raw_src, file_label, extra_retirements, reference_date)
     if low_name.endswith(".json"):
         return _scan_mcp_json(raw_src, file_label)
     if low_name.endswith(".toml"):
-        return _scan_codex_toml(raw_src, file_label, is_requirements=(low_name == "requirements.toml"))
+        return _scan_codex_toml(
+            raw_src, file_label, extra_retirements, reference_date, is_requirements=(low_name == "requirements.toml"),
+        )
     if low_name.endswith((".md", ".mdc")):
         return _scan_skill_markdown(raw_src, file_label)
     if low_name.endswith((".mcp.yaml", ".mcp.yml")) or low_name in ("mcp.yaml", "mcp.yml"):

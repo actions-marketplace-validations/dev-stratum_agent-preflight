@@ -1,22 +1,17 @@
 # Security Policy
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-Please do **not** open public GitHub issues for security vulnerabilities.
+Use [GitHub Private Vulnerability Reporting](https://github.com/dev-stratum/agent-preflight/security/advisories/new) for sensitive reports. Keep them out of public issues.
 
-Report vulnerabilities privately through GitHub Private Vulnerability Reporting:
+Include the affected version or commit, minimal offline input, expected behavior, observed result and impact. Use sanitized data. Remove credentials, account identifiers, private project names and machine-specific paths.
 
-https://github.com/dev-stratum/agent-preflight/security/advisories/new
+## Handling local data
 
-Include:
+The scanner uses the Python standard library and runs locally without telemetry or outbound network imports. It reads source, configuration and, when requested, local Git objects. Treat scanned content and sample tool metadata as untrusted data.
 
-- Affected version or commit SHA
-- Minimal offline reproduction input (no live API keys or personal data)
-- Expected behavior vs. observed behavior
-- Impact assessment (for example, false negative in a security rule, codemod corruption, or firewall bypass)
+Review reports and diffs before sharing them. Diagnostics can include file paths, source excerpts, model names, tool metadata and endpoint origins. The CLI masks selected sensitive evidence. It cannot identify every confidential value. Keep generated artifacts in an access-controlled location.
 
-## Scope & Guarantees
+Review lockfile changes with the underlying configuration. A matching digest establishes that content matches a reviewed snapshot. The trust decision belongs to the reviewer.
 
-- `agent-preflight` performs 100% offline local analysis with zero runtime dependencies and zero network imports inside `src/agent_preflight/`.
-- Reports are generated locally; no code, prompts, or telemetry leave your machine.
-- Security fixes are targeted for the next minor or patch release with regression tests added under `tests/` and `benchmarks/`.
+Security fixes target a minor or patch release with regression coverage in the offline suite.

@@ -16,3 +16,12 @@
     - markdown
   pass_filenames: true
   require_serial: false
+
+- id: agent-preflight-staged
+  name: agent-preflight (staged changes)
+  description: Check the Git index with project import context and report only changed lines.
+  entry: agent-preflight --staged
+  language: python
+  pass_filenames: false
+  require_serial: true
+  always_run: true

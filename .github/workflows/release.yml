@@ -36,10 +36,12 @@ jobs:
           set -euo pipefail
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]" mypy
+          python -c 'import os, sys; from agent_preflight.models import TOOL_VERSION; sys.exit(os.environ["TAG"] != "v" + TOOL_VERSION)'
+          python -m agent_preflight verify-lock .
           pytest -v
           mypy --strict src
           python benchmarks/evaluate.py --strict
-          python -m agent_preflight --fail-on note --format text src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
+          python -m agent_preflight --strict-paths --fail-on note --format text --verify-codex-schema src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
           python -m agent_preflight doctor
 
       - name: Create GitHub Release with CycloneDX AI-BOM and SHA256SUMS
@@ -52,9 +54,10 @@ jobs:
           fi
           ASSET_DIR="${RUNNER_TEMP}/apf_release_assets"
           mkdir -p "${ASSET_DIR}"
-          python -m agent_preflight inventory --format cyclonedx src integrations sdks > "${ASSET_DIR}/aibom.cdx.json"
-          python -m agent_preflight posture --format markdown src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows > "${ASSET_DIR}/owasp-asi-scorecard.md"
-          (cd "${ASSET_DIR}" && sha256sum aibom.cdx.json owasp-asi-scorecard.md > SHA256SUMS.txt)
+          REFERENCE_DATE="$(git log -1 --format=%cs HEAD)"
+          python -m agent_preflight inventory --format cyclonedx --reference-date "${REFERENCE_DATE}" src integrations sdks > "${ASSET_DIR}/aibom.cdx.json"
+          python -m agent_preflight posture --format markdown --reference-date "${REFERENCE_DATE}" src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows > "${ASSET_DIR}/owasp-asi-scorecard.md"
+          (cd "${ASSET_DIR}" && sha256sum aibom.cdx.json owasp-asi-scorecard.md > SHA256SUMS.txt && sha256sum --check SHA256SUMS.txt)
           python - <<'PY'
           import os
           from pathlib import Path

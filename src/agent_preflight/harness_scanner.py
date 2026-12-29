@@ -9,7 +9,7 @@ from pathlib import Path
 
 from agent_preflight.manifest_scanner import check_mcp_package_advisories, scan_manifest_source
 from agent_preflight.models import Category, Finding, Severity
-from agent_preflight.rules import match_retired_model
+from agent_preflight.model_settings import check_configured_models
 from agent_preflight.structured_data import parse_yaml_lite
 
 SUPPORTED_HARNESSES: tuple[str, ...] = (
@@ -40,7 +40,7 @@ def _norm_parts(target: Path) -> tuple[str, str]:
 def detect_harness_name(abs_item: Path) -> str | None:
     """Identify which coding-agent harness owns a config or instruction file."""
     low_name, posix_low = _norm_parts(abs_item)
-    if low_name in ("codex.toml", "requirements.toml", "agents.override.md") or posix_low.endswith(("/.codex/config.toml", "/.codex/requirements.toml")) or posix_low in (".codex/config.toml", ".codex/requirements.toml"):
+    if low_name in ("codex.toml", "requirements.toml", "agents.md", "agents.override.md") or posix_low.endswith(("/.codex/config.toml", "/.codex/requirements.toml")) or posix_low in (".codex/config.toml", ".codex/requirements.toml"):
         return "codex"
     if low_name == "claude.md" or low_name == "claude_desktop_config.json" or posix_low in (".claude/settings.json", ".claude/settings.local.json") or posix_low.endswith(("/.claude/settings.json", "/.claude/settings.local.json")) or "/.claude/skills/" in posix_low or posix_low.startswith(".claude/skills/"):
         return "claude-code"
@@ -70,7 +70,7 @@ def detect_harness_name(abs_item: Path) -> str | None:
 
 
 def is_harness_target(abs_item: Path) -> bool:
-    """Return True for files owned by the extended v0.6.0 harness scanner."""
+    """Return True for files handled by the extended harness scanner."""
     low_name, posix_low = _norm_parts(abs_item)
     if low_name in ("opencode.json", "gemini.md", "agents.override.md", ".windsurfrules", ".clinerules", ".roomodes", ".roorules", ".aider.conf.yml", "conventions.md"):
         return True
@@ -94,34 +94,6 @@ def _line_of(raw_lines: list[str], needle: str, fallback: int = 1) -> int:
             if needle in txt:
                 return idx
     return max(1, fallback)
-
-
-def _check_model_value(
-    raw_model: str,
-    file_label: str,
-    line_no: int,
-    extra_retirements: dict[str, tuple[str, str, str]] | None,
-    reference_date: date | None,
-) -> Finding | None:
-    cleaned = raw_model.strip()
-    candidate = cleaned.split("/", 1)[1] if "/" in cleaned else cleaned
-    hit = match_retired_model(candidate, extra_retirements=extra_retirements, reference_date=reference_date)
-    if hit is None:
-        return None
-    _key, sunset_iso, status, repl_note, sev, delta_days = hit
-    timing = f"shut down on {sunset_iso}" if status == "shutdown" else f"retires in {delta_days}d ({sunset_iso})"
-    return Finding(
-        rule_id="APF001",
-        severity=sev,
-        category=Category.MIGRATION,
-        message=f"Model '{cleaned}' {timing}; migrate to {repl_note}.",
-        file_path=file_label,
-        line=max(1, line_no),
-        snippet=cleaned[:120],
-        remediation=f"Replace '{cleaned}' with {repl_note.split(' (', 1)[0]}.",
-        confidence="high",
-        reachability="config",
-    )
 
 
 def _scan_markdown_via_manifest(raw_src: str, file_label: str) -> list[Finding]:
@@ -153,11 +125,7 @@ def _scan_opencode_json(
         return out
     raw_lines = raw_src.splitlines()
 
-    model_val = parsed.get("model")
-    if isinstance(model_val, str):
-        hit = _check_model_value(model_val, file_label, _line_of(raw_lines, model_val), extra_retirements, reference_date)
-        if hit is not None:
-            out.append(hit)
+    out.extend(check_configured_models(parsed, raw_lines, file_label, extra_retirements, reference_date))
 
     perms = parsed.get("permission")
     if isinstance(perms, str) and perms.strip().lower() == "allow":
@@ -295,12 +263,9 @@ def _scan_aider_conf(
     doc = parse_yaml_lite(raw_src)
     if not isinstance(doc.data, dict):
         return out
-    for model_key in ("model", "weak-model", "editor-model"):
-        raw_m = doc.data.get(model_key)
-        if isinstance(raw_m, str):
-            hit = _check_model_value(raw_m, file_label, doc.lines.get(model_key, 1), extra_retirements, reference_date)
-            if hit is not None:
-                out.append(hit)
+    out.extend(check_configured_models(
+        doc.data, raw_src.splitlines(), file_label, extra_retirements, reference_date, doc.lines,
+    ))
     if doc.data.get("yes-always") is True:
         out.append(Finding(
             rule_id="APF307", severity=Severity.WARNING, category=Category.SECURITY,
@@ -385,24 +350,20 @@ def _scan_continue_config(
         if item.rule_id == "APF302"
     ]
     data: object = None
+    locations: dict[str, int] = {}
     if file_label.lower().endswith(".json"):
         try:
             data = json.loads(raw_src)
         except json.JSONDecodeError:
             return out
     else:
-        data = parse_yaml_lite(raw_src).data
+        doc = parse_yaml_lite(raw_src)
+        data, locations = doc.data, doc.lines
     if not isinstance(data, dict):
         return out
     raw_lines = raw_src.splitlines()
 
-    models_obj = data.get("models")
-    if isinstance(models_obj, list):
-        for m_entry in models_obj:
-            if isinstance(m_entry, dict) and isinstance(m_entry.get("model"), str):
-                hit = _check_model_value(m_entry["model"], file_label, _line_of(raw_lines, m_entry["model"]), extra_retirements, reference_date)
-                if hit is not None:
-                    out.append(hit)
+    out.extend(check_configured_models(data, raw_lines, file_label, extra_retirements, reference_date, locations))
 
     mcp_obj = data.get("mcpServers")
     if isinstance(mcp_obj, list):

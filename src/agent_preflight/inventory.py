@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-from agent_preflight.clike_lexer import tokenize_clike
+from agent_preflight.clike_lexer import index_bindings, index_objects, tokenize_clike
 from agent_preflight.harness_scanner import detect_harness_name, is_harness_target
 from agent_preflight.manifest_scanner import is_manifest_target
+from agent_preflight.model_settings import configured_models, python_routes
+from agent_preflight.reporting import markdown_cell, portable_path, public_endpoint
 from agent_preflight.rules import (
     RETIRED_API_ENDPOINTS,
     extract_finetune_base_model,
@@ -20,6 +24,7 @@ from agent_preflight.rules import (
     is_rule_table_name,
     match_retired_model,
     resolve_retirement_status,
+    retired_route,
 )
 from agent_preflight.structured_data import parse_toml, parse_yaml_lite
 
@@ -93,10 +98,20 @@ class InventoryReport:
     agent_skills: list[str] = field(default_factory=list)
     agent_harnesses: list[str] = field(default_factory=list)
     earliest_breakage: dict[str, object] | None = None
+    reference_date: str = ""
+
+    def due_within(self, days: int) -> bool:
+        """Include overdue items and the final day of the requested window."""
+        if days < 0:
+            raise ValueError("--fail-within must be non-negative.")
+        earliest = self.earliest_breakage
+        remaining = earliest.get("days_remaining") if earliest else None
+        return isinstance(remaining, int) and remaining <= days
 
     def to_dict(self) -> dict[str, object]:
         return {
             "files_scanned": self.files_scanned,
+            "reference_date": self.reference_date,
             "earliest_breakage": self.earliest_breakage,
             "models": [item.to_dict() for item in self.models],
             "endpoints": self.endpoints,
@@ -106,19 +121,26 @@ class InventoryReport:
         }
 
 
-def _rel_label(abs_item: Path, root_dir: Path | None) -> str:
-    if root_dir is not None:
-        try:
-            return abs_item.resolve().relative_to(root_dir.resolve()).as_posix()
-        except (ValueError, OSError):
-            pass
-    return abs_item.as_posix()
+_PACKAGE = re.compile(r"(?:@[\w.-]+/)?[\w.-]+(?:\[[\w,.-]+\])?(?:(?:@|==)[\w.+~^*<>-]+)?")
+_EXACT_PIN = re.compile(r"(?:@(?:\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?|[a-fA-F0-9]{7,40})|==\d+(?:\.\d+)+(?:[a-zA-Z][\w.-]*)?)$")
 
 
-def _is_pinned_arg(pkg_arg: str) -> bool:
-    if pkg_arg.lower().endswith("@latest"):
-        return False
-    return ("==" in pkg_arg) or (pkg_arg.count("@") >= 1 and any(ch.isdigit() for ch in pkg_arg.rsplit("@", 1)[-1]))
+def _launcher(cmd: str, args: list[str], endpoint: str, transport: str) -> tuple[str, bool | None]:
+    if endpoint:
+        return public_endpoint(endpoint), None
+    leaf = cmd.replace("\\", "/").rsplit("/", 1)[-1]
+    if not re.fullmatch(r"[\w.-]+", leaf):
+        return transport, None
+    runner = re.sub(r"\.(cmd|exe)$", "", leaf.lower())
+    if runner not in ("npx", "uvx", "pipx", "bunx"):
+        return leaf, None
+    for arg in args:
+        if arg in ("-y", "--yes", "--no-install", "--", "--quiet") or (runner == "pipx" and arg == "run"):
+            continue
+        if arg.startswith("-") or not _PACKAGE.fullmatch(arg):
+            return runner, None
+        return f"{runner} {arg}", bool(_EXACT_PIN.search(arg))
+    return runner, None
 
 
 def _entry_from_mcp_dict(srv_name: str, srv_cfg: dict[str, object], rel_file: str) -> McpServerEntry:
@@ -133,16 +155,9 @@ def _entry_from_mcp_dict(srv_name: str, srv_cfg: dict[str, object], rel_file: st
     args_list = extra_args + ([str(x) for x in raw_args] if isinstance(raw_args, list) else [])
     url_val = str(srv_cfg.get("url", "") or srv_cfg.get("endpoint", "") or "").strip()
     transport = str(srv_cfg.get("transport", "") or srv_cfg.get("type", "") or ("http" if url_val else "stdio")).lower()
-    pinned: bool | None = None
-    launcher = url_val or cmd or transport
-    cmd_leaf = Path(cmd).name.lower() if cmd else ""
-    if cmd_leaf in ("npx", "uvx", "pipx", "bunx"):
-        pkg = next((a for a in args_list if not a.startswith("-")), "")
-        if pkg:
-            launcher = f"{cmd_leaf} {pkg}"
-            pinned = _is_pinned_arg(pkg)
+    launcher, pinned = _launcher(cmd, args_list, url_val, transport)
     return McpServerEntry(
-        name=srv_name,
+        name=srv_name.strip() or "unnamed",
         source_file=rel_file,
         transport=transport,
         launcher=launcher,
@@ -171,9 +186,17 @@ def build_inventory(
     *,
     extra_retirements: dict[str, tuple[str, str, str]] | None = None,
     reference_date: date | None = None,
+    sources: dict[Path, str] | None = None,
 ) -> InventoryReport:
     """Build a deterministic offline AI-BOM across target files."""
-    files_list = sorted(item.resolve() for item in target_files)
+    # A staged file may be absent or replaced by a link in the working tree.
+    files_list = sorted(
+        {Path(os.path.abspath(item)) if sources is not None else item.resolve() for item in target_files},
+        key=lambda item: item.as_posix(),
+    )
+    root = root_dir.resolve() if root_dir else Path.cwd()
+    reference_date = reference_date or datetime.now(timezone.utc).date()
+    overrides = {name.lower() for name in (extra_retirements or {})}
     model_locs: dict[str, set[str]] = {}
     endpoint_locs: dict[str, set[str]] = {}
     mcp_entries: list[McpServerEntry] = []
@@ -184,28 +207,20 @@ def build_inventory(
         cleaned = raw_val.strip()
         if not cleaned:
             return
-        if not is_known_model_id(cleaned) and "/" in cleaned and not cleaned.lower().startswith("ft:"):
+        if cleaned.lower() not in overrides and not is_known_model_id(cleaned) and "/" in cleaned and not cleaned.lower().startswith("ft:"):
             cleaned = cleaned.split("/", 1)[1].strip()
-        if not is_known_model_id(cleaned):
+        if cleaned.lower() not in overrides and not is_known_model_id(cleaned):
             return
         model_locs.setdefault(cleaned, set()).add(f"{rel_file}:{line_no}")
 
-    def record_endpoints(raw_val: str, rel_file: str, line_no: int) -> None:
-        for ep in RETIRED_API_ENDPOINTS:
-            if ep in raw_val:
-                endpoint_locs.setdefault(ep, set()).add(f"{rel_file}:{line_no}")
-
     for abs_item in files_list:
-        rel_file = _rel_label(abs_item, root_dir)
+        rel_file = portable_path(abs_item.as_posix(), root)
         h_name = detect_harness_name(abs_item)
         if h_name is not None:
             harnesses.add(h_name)
         if is_harness_target(abs_item) and (abs_item.suffix.lower() in ('.md', '.mdc') or abs_item.name.lower() in ('.clinerules', '.windsurfrules', '.roorules')):
             skills.append(rel_file)
-        try:
-            raw_src = abs_item.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
+        raw_src = sources[abs_item] if sources is not None else abs_item.read_text(encoding="utf-8-sig", errors="replace")
         ext = abs_item.suffix.lower()
 
         if ext == ".py":
@@ -235,49 +250,51 @@ def build_inventory(
                 elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                     if any(isinstance(t, ast.Name) and "model" in t.id.lower() for t in node.targets):
                         record_model(node.value.value, rel_file, node.lineno)
-                if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    record_endpoints(node.value, rel_file, getattr(node, "lineno", 1))
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and "model" in node.target.id.lower():
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        record_model(node.value.value, rel_file, node.value.lineno)
+            for ep, line in python_routes(tree):
+                endpoint_locs.setdefault(ep, set()).add(f"{rel_file}:{line}")
         elif ext in _CLIKE_LANG_MAP:
-            tokens = tokenize_clike(raw_src, lang=_CLIKE_LANG_MAP[ext])
+            lang = _CLIKE_LANG_MAP[ext]
+            tokens = tokenize_clike(raw_src, lang=lang)
+            bindings = index_bindings(tokens)
+            for obj in index_objects(tokens, lang).values():
+                for field_name in ("model", "Model"):
+                    index = obj.fields.get(field_name)
+                    if index is not None and index < obj.end:
+                        bound = bindings.get(index, index)
+                        if bound >= 0 and tokens[bound].kind == "STR":
+                            record_model(tokens[bound].str_value, rel_file, tokens[index].line)
             for idx, tok in enumerate(tokens):
                 if tok.kind == "STR":
-                    record_endpoints(tok.str_value, rel_file, tok.line)
-                    if is_known_model_id(tok.str_value):
-                        prev = tokens[idx - 1].value if idx > 0 else ""
-                        prev2 = tokens[idx - 2].value if idx > 1 else ""
-                        if prev in (":", "=") and ("model" in prev2.lower() or prev2 in ("model", "Model")):
-                            record_model(tok.str_value, rel_file, tok.line)
+                    endpoint = retired_route(tok.str_value)
+                    if endpoint is not None and (not idx or tokens[idx - 1].value not in ("==", "!=", "===", "!==")):
+                        endpoint_locs.setdefault(endpoint, set()).add(f"{rel_file}:{tok.line}")
+                    if idx >= 2 and tokens[idx - 1].value in ("=", ":=") and "model" in tokens[idx - 2].value.lower():
+                        record_model(tok.str_value, rel_file, tok.line)
         elif is_manifest_target(abs_item) or is_harness_target(abs_item):
             low_name = abs_item.name.lower()
             if low_name.endswith((".md", ".mdc")):
                 skills.append(rel_file)
-            elif low_name.endswith(".json"):
+                continue
+            parsed: object = None
+            locations: dict[str, int] = {}
+            if low_name.endswith(".json"):
                 try:
                     parsed = json.loads(raw_src)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(parsed, dict):
-                    mcp_entries.extend(_extract_mcp_entries(parsed, rel_file))
-                    if isinstance(parsed.get("model"), str):
-                        record_model(str(parsed["model"]), rel_file, 1)
-                    if isinstance(parsed.get("models"), list):
-                        for m_item in parsed["models"]:
-                            if isinstance(m_item, dict) and isinstance(m_item.get("model"), str):
-                                record_model(str(m_item["model"]), rel_file, 1)
             elif low_name.endswith(".toml"):
                 doc = parse_toml(raw_src)
-                mcp_entries.extend(_extract_mcp_entries(doc.data, rel_file))
+                parsed, locations = doc.data, doc.lines
             elif low_name.endswith((".yml", ".yaml")):
                 doc_y = parse_yaml_lite(raw_src)
-                if isinstance(doc_y.data, dict):
-                    mcp_entries.extend(_extract_mcp_entries(doc_y.data, rel_file))
-                    for m_key in ("model", "weak-model", "editor-model"):
-                        if isinstance(doc_y.data.get(m_key), str):
-                            record_model(str(doc_y.data[m_key]), rel_file, doc_y.lines.get(m_key, 1))
-                    if isinstance(doc_y.data.get("models"), list):
-                        for m_item in doc_y.data["models"]:
-                            if isinstance(m_item, dict) and isinstance(m_item.get("model"), str):
-                                record_model(str(m_item["model"]), rel_file, 1)
+                parsed, locations = doc_y.data, doc_y.lines
+            if isinstance(parsed, dict):
+                mcp_entries.extend(_extract_mcp_entries(parsed, rel_file))
+                for value, line in configured_models(parsed, raw_src.splitlines(), locations):
+                    record_model(value, rel_file, line)
 
     model_rows: list[ModelUsage] = []
     earliest_break: dict[str, object] | None = None
@@ -345,6 +362,7 @@ def build_inventory(
         agent_skills=sorted(set(skills)),
         agent_harnesses=sorted(harnesses),
         earliest_breakage=earliest_break,
+        reference_date=reference_date.isoformat(),
     )
 
 
@@ -356,13 +374,35 @@ def format_inventory_markdown(inv: InventoryReport) -> str:
         f"Scanned **{inv.files_scanned}** file(s).",
         f"**Detected harnesses:** {', '.join(inv.agent_harnesses)}" if inv.agent_harnesses else "**Detected harnesses:** none",
     ]
+    if inv.reference_date:
+        lines.append(f"Policy date **{inv.reference_date}**")
     if inv.earliest_breakage is not None:
         target_name = inv.earliest_breakage.get("model_id") or inv.earliest_breakage.get("endpoint")
         lines.append(
-            f"**Earliest breakage:** `{target_name}` — `{inv.earliest_breakage['status']}` "
+            f"**Earliest breakage:** `{markdown_cell(target_name)}` — `{inv.earliest_breakage['status']}` "
             f"({inv.earliest_breakage['sunset_date']}, {inv.earliest_breakage['days_remaining']}d)"
         )
     lines.append("")
+    schedule: list[tuple[str, str, str, tuple[str, ...]]] = [
+        (model.sunset_date, model.model_id, model.replacement or "-", model.locations)
+        for model in inv.models if model.sunset_date
+    ]
+    for endpoint in inv.endpoints:
+        locations = endpoint.get("locations")
+        schedule.append((
+            str(endpoint["sunset_date"]), str(endpoint["endpoint"]), str(endpoint["remediation"]),
+            tuple(str(loc) for loc in locations) if isinstance(locations, list) else (),
+        ))
+    if schedule:
+        lines.extend([
+            "## Migration schedule", "",
+            "| Sunset | Model or endpoint | Suggested change | Locations |",
+            "| :--- | :--- | :--- | :--- |",
+        ])
+        for sunset, name, change, locs in sorted(schedule):
+            sources = ", ".join(f"`{markdown_cell(loc)}`" for loc in locs)
+            lines.append(f"| {sunset} | `{markdown_cell(name)}` | {markdown_cell(change)} | {sources} |")
+        lines.append("")
     if inv.models:
         lines.extend([
             "## Models",
@@ -373,8 +413,8 @@ def format_inventory_markdown(inv: InventoryReport) -> str:
         for row in inv.models:
             days_txt = str(row.days_remaining) if row.days_remaining is not None else "-"
             lines.append(
-                f"| `{row.model_id}` | {row.provider} | `{row.status}` | "
-                f"{row.sunset_date or '-'} | {days_txt} | `{row.replacement or '-'}` |"
+                f"| `{markdown_cell(row.model_id)}` | {row.provider} | `{row.status}` | "
+                f"{row.sunset_date or '-'} | {days_txt} | `{markdown_cell(row.replacement or '-')}` |"
             )
         lines.append("")
     if inv.endpoints:
@@ -385,8 +425,8 @@ def format_inventory_markdown(inv: InventoryReport) -> str:
             "| :--- | :--- | :--- | :--- |",
         ])
         for ep in inv.endpoints:
-            locs = ep["locations"]
-            loc_count = len(locs) if isinstance(locs, list) else 0
+            endpoint_locations = ep["locations"]
+            loc_count = len(endpoint_locations) if isinstance(endpoint_locations, list) else 0
             lines.append(f"| `{ep['endpoint']}` | `{ep['status']}` | {ep['sunset_date']} | {loc_count} |")
         lines.append("")
     if inv.mcp_servers:
@@ -398,12 +438,12 @@ def format_inventory_markdown(inv: InventoryReport) -> str:
         ])
         for srv in inv.mcp_servers:
             pin_txt = "-" if srv.pinned is None else ("yes" if srv.pinned else "no")
-            lines.append(f"| `{srv.name}` | `{srv.transport}` | `{srv.launcher}` | {pin_txt} | `{srv.source_file}` |")
+            lines.append(f"| `{markdown_cell(srv.name)}` | `{markdown_cell(srv.transport)}` | `{markdown_cell(srv.launcher)}` | {pin_txt} | `{markdown_cell(srv.source_file)}` |")
         lines.append("")
     if inv.agent_skills:
         lines.append("## Agent Skills & Instruction Files")
         lines.append("")
         for sk in inv.agent_skills:
-            lines.append(f"- `{sk}`")
+            lines.append(f"- `{markdown_cell(sk)}`")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"

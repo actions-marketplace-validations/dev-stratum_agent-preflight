@@ -1,0 +1,7 @@
+model = "gpt-6.3-astra"
+
+[permissions]
+deny_read = ["**/.env*", "**/id_*", "**/.aws/**", "**/.kube/**"]
+
+[profiles.review]
+model = "gpt-6-luna"

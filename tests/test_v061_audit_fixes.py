@@ -39,11 +39,11 @@ def test_continue_dict_filepath_shell_wrapper_and_config_json() -> None:
     assert detect_harness_name(Path(".continue/config.json")) == "continue"
     assert is_harness_target(Path(".continue/config.json")) is True
     json_hits = scan_harness_source(
-        json.dumps({"models": [{"model": "gpt-4o"}]}),
+        '{\n  "models": [\n    {"model": "gpt-4o"}\n  ]\n}\n',
         ".continue/config.json",
         reference_date=DEC_28_2026,
     )
-    assert {h.rule_id for h in json_hits} == {"APF001"}
+    assert [(h.rule_id, h.line) for h in json_hits] == [("APF001", 3)]
 
 
 def test_opencode_shorthand_agents_override_and_roo_rules() -> None:

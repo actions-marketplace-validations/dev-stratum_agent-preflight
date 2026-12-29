@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from agent_preflight.clike_lexer import tokenize_clike
+from agent_preflight.clike_lexer import CLikeToken, request_kind, tokenize_clike
+from agent_preflight.reporting import portable_path
 from agent_preflight.rules import (
     GPT62_PLUS_MODELS,
     GPT63_MODELS,
@@ -94,11 +95,7 @@ def _kw_removal_span(raw_src: str, start: int, end: int) -> tuple[int, int]:
             while r < n and raw_src[r] in (" ", "\t"):
                 r += 1
         return (start, r)
-    l = start
-    while l > 0 and raw_src[l - 1] in (" ", "\t"):
-        l -= 1
-    if l > 0 and raw_src[l - 1] == ",":
-        return (l - 1, end)
+    # Python permits a trailing comma. Leaving it avoids overlapping adjacent removals.
     return (start, end)
 
 
@@ -119,6 +116,10 @@ def _extract_model_str(call_node: ast.Call) -> str | None:
         if kw.arg == "model" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
             return kw.value.value
     return None
+
+
+def _is_constant(expr: ast.expr, value: str) -> bool:
+    return isinstance(expr, ast.Constant) and expr.value == value
 
 
 def _file_imports_module(tree: ast.Module, module_name: str) -> bool:
@@ -146,26 +147,32 @@ def _transform_python_ast(raw_src: str, allow_model_migrations: bool = False) ->
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        tail = _call_tail(node.func)
+        tail = "." + _call_tail(node.func)
+        is_responses = tail.endswith((".responses.create", ".responses.stream"))
+        is_chat = tail.endswith(".chat.completions.create")
+        is_messages = tail.endswith((".messages.create", ".messages.stream"))
+        if not (is_responses or is_chat or is_messages):
+            continue
         model_raw = _extract_model_str(node)
-        model_norm = normalize_model_key(model_raw) if model_raw else ""
-        is_responses = tail.endswith("responses.create") or tail.endswith("responses.stream")
-        is_chat = tail.endswith("chat.completions.create")
+        model_id = model_raw.strip().lower() if model_raw else ""
+        is_anthropic_call = is_messages and (
+            model_id.startswith("claude-") or (has_anthropic_import and not model_id)
+        )
+        replacement_model = SAFE_AUTO_MODEL_MIGRATIONS.get(model_id) if allow_model_migrations else None
+        model_norm = normalize_model_key(replacement_model or model_id)
         is_gpt62_plus = model_norm in GPT62_PLUS_MODELS
         is_gpt63 = model_norm in GPT63_MODELS
         is_gpt61_sol = model_norm == "gpt-6.1-sol"
-        is_anthropic_call = (
-            (model_raw is not None and model_raw.strip().lower().startswith("claude-"))
-            or (has_anthropic_import and tail.endswith("messages.create"))
-        )
 
         kw_map: dict[str, ast.keyword] = {}
         for kw in node.keywords:
             if kw.arg is not None:
                 kw_map[kw.arg] = kw
+        if len(kw_map) != len(node.keywords):
+            # An unpacked mapping can already supply a replacement keyword.
+            continue
 
         if allow_model_migrations and model_raw is not None and (is_responses or is_chat or is_anthropic_call):
-            replacement_model = SAFE_AUTO_MODEL_MIGRATIONS.get(model_raw.strip().lower())
             if replacement_model is not None and "model" in kw_map:
                 mv = kw_map["model"].value
                 vs = idx.offset(mv.lineno, mv.col_offset)
@@ -173,7 +180,7 @@ def _transform_python_ast(raw_src: str, allow_model_migrations: bool = False) ->
                 quote = raw_src[vs] if vs < len(raw_src) and raw_src[vs] in ("'", '"') else '"'
                 edits.append(_SpanEdit(vs, ve, f"{quote}{replacement_model}{quote}", "opt-in model migration"))
 
-        if is_responses or is_gpt62_plus:
+        if is_responses:
             if "response_format" in kw_map and "text" not in kw_map:
                 kw = kw_map["response_format"]
                 if kw.lineno is not None and kw.end_lineno is not None and kw.end_col_offset is not None:
@@ -186,14 +193,13 @@ def _transform_python_ast(raw_src: str, allow_model_migrations: bool = False) ->
 
             if "max_tokens" in kw_map and "max_output_tokens" not in kw_map:
                 kw = kw_map["max_tokens"]
-                if kw.lineno is not None and kw.end_lineno is not None and kw.end_col_offset is not None:
-                    val_s = idx.offset(kw.value.lineno, kw.value.col_offset)
-                    val_e = idx.offset(kw.value.end_lineno or kw.value.lineno, kw.value.end_col_offset or kw.value.col_offset)
-                    k_s = idx.offset(kw.lineno, kw.col_offset)
-                    k_e = idx.offset(kw.end_lineno, kw.end_col_offset)
-                    edits.append(_SpanEdit(k_s, k_e, f"max_output_tokens={raw_src[val_s:val_e]}", "max_tokens->max_output_tokens"))
+                k_s = idx.offset(kw.lineno, kw.col_offset)
+                edits.append(_SpanEdit(k_s, k_s + len("max_tokens"), "max_output_tokens", "output limit"))
 
-            if "prompt_cache_retention" in kw_map and "prompt_cache_options" not in kw_map:
+            if (
+                "prompt_cache_retention" in kw_map and "prompt_cache_options" not in kw_map
+                and _is_constant(kw_map["prompt_cache_retention"].value, "30m")
+            ):
                 kw = kw_map["prompt_cache_retention"]
                 if kw.lineno is not None and kw.end_lineno is not None and kw.end_col_offset is not None:
                     k_s = idx.offset(kw.lineno, kw.col_offset)
@@ -203,7 +209,10 @@ def _transform_python_ast(raw_src: str, allow_model_migrations: bool = False) ->
             if is_gpt62_plus and "instructions" in kw_map and "input" in kw_map:
                 inst_kw = kw_map["instructions"]
                 inp_kw = kw_map["input"]
-                if isinstance(inp_kw.value, ast.List) and inst_kw.lineno is not None and inst_kw.end_lineno is not None and inst_kw.end_col_offset is not None:
+                if (
+                    isinstance(inp_kw.value, ast.List) and isinstance(inst_kw.value, (ast.Constant, ast.Name))
+                    and inst_kw.end_lineno is not None and inst_kw.end_col_offset is not None
+                ):
                     i_vs = idx.offset(inst_kw.value.lineno, inst_kw.value.col_offset)
                     i_ve = idx.offset(inst_kw.value.end_lineno or inst_kw.value.lineno, inst_kw.value.end_col_offset or inst_kw.value.col_offset)
                     inst_expr = raw_src[i_vs:i_ve]
@@ -251,7 +260,7 @@ def _transform_python_ast(raw_src: str, allow_model_migrations: bool = False) ->
                     k_e = idx.offset(kw.end_lineno, kw.end_col_offset)
                     edits.append(_SpanEdit(k_s, k_e, f'output_config={{"format": {raw_src[val_s:val_e]}}}', "output_format->output_config.format"))
             for removed_kw in ("temperature", "top_p", "top_k"):
-                if removed_kw in kw_map:
+                if removed_kw in kw_map and isinstance(kw_map[removed_kw].value, ast.Constant):
                     kw = kw_map[removed_kw]
                     if kw.lineno is not None and kw.end_lineno is not None and kw.end_col_offset is not None:
                         k_s = idx.offset(kw.lineno, kw.col_offset)
@@ -259,74 +268,130 @@ def _transform_python_ast(raw_src: str, allow_model_migrations: bool = False) ->
                         rm_s, rm_e = _kw_removal_span(raw_src, k_s, k_e)
                         edits.append(_SpanEdit(rm_s, rm_e, "", f"remove {removed_kw}"))
 
-    return _apply_non_overlapping(raw_src, edits)
+    updated, count = _apply_non_overlapping(raw_src, edits)
+    if count:
+        try:
+            ast.parse(updated)
+        except SyntaxError:
+            return raw_src, 0
+    return updated, count
+
+
+def _delimiter_pairs(tokens: list[CLikeToken]) -> dict[int, int]:
+    """Match brackets once and decline edits on unbalanced input."""
+    closes = {"(": ")", "[": "]", "{": "}"}
+    stack: list[int] = []
+    pairs: dict[int, int] = {}
+    for i, token in enumerate(tokens):
+        if token.kind != "PUNCT":
+            continue
+        if token.value in closes:
+            stack.append(i)
+        elif token.value in closes.values():
+            if not stack or closes[tokens[stack[-1]].value] != token.value:
+                return {}
+            pairs[stack.pop()] = i
+    return {} if stack else pairs
+
+
+def _object_fields(
+    tokens: list[CLikeToken], start: int, pairs: dict[int, int],
+) -> dict[str, tuple[int, int]]:
+    """Map top-level keys to their token spans. Skip spreads, computed keys and duplicates."""
+    end = pairs[start]
+    fields: dict[str, tuple[int, int]] = {}
+    i = start + 1
+    while i < end:
+        token = tokens[i]
+        if token.kind not in ("IDENT", "STR") or i + 1 >= end or tokens[i + 1].value != ":":
+            return {}
+        key = token.str_value if token.kind == "STR" else token.value
+        if key in fields:
+            return {}
+        j = i + 2
+        while j < end and tokens[j].value != ",":
+            j = pairs.get(j, j) + 1
+        if j == i + 2:
+            return {}
+        fields[key] = (i, j - 1)
+        i = j + 1
+    return fields
+
+
+def _literal_field(
+    tokens: list[CLikeToken], fields: dict[str, tuple[int, int]], key: str,
+) -> CLikeToken | None:
+    if key not in fields:
+        return None
+    start, last = fields[key]
+    return tokens[last] if last == start + 2 and tokens[last].kind == "STR" else None
+
+
+def _rename(token: CLikeToken, value: str) -> str:
+    quote = token.value[0] if token.kind == "STR" else ""
+    return f"{quote}{value}{quote}"
+
+
+def _go_imports_time(tokens: list[CLikeToken], pairs: dict[int, int]) -> bool:
+    for i, token in enumerate(tokens[:-1]):
+        if token.value != "import":
+            continue
+        if tokens[i + 1].kind == "STR" and tokens[i + 1].str_value == "time":
+            return True
+        if tokens[i + 1].value == "(":
+            for j in range(i + 2, pairs.get(i + 1, i + 1)):
+                prev = tokens[j - 1]
+                if tokens[j].kind == "STR" and tokens[j].str_value == "time" and (
+                    prev.value in ("(", ";") or prev.kind == "STR"
+                ):
+                    return True
+    return False
 
 
 def _transform_clike_tokens(raw_src: str, lang: str, allow_model_migrations: bool = False) -> tuple[str, int]:
     tokens = tokenize_clike(raw_src, lang=lang)
+    pairs = _delimiter_pairs(tokens)
     edits: list[_SpanEdit] = []
     if lang == "go":
-        has_time_import = any(tok.kind == "STR" and tok.str_value == "time" for tok in tokens)
-        if has_time_import:
-            for i in range(len(tokens) - 4):
-                t0, t1, t2, t3, t4 = tokens[i], tokens[i + 1], tokens[i + 2], tokens[i + 3], tokens[i + 4]
-                if (
-                    t0.kind == "IDENT" and t0.value == "http"
-                    and t1.kind == "PUNCT" and t1.value == "."
-                    and t2.kind == "IDENT" and t2.value == "Client"
-                    and t3.kind == "PUNCT" and t3.value == "{"
-                    and t4.kind == "PUNCT" and t4.value == "}"
-                ):
-                    edits.append(_SpanEdit(t3.start, t4.end, "{Timeout: 30 * time.Second}", "go http.Client timeout"))
+        if _go_imports_time(tokens, pairs):
+            for start, end in pairs.items():
+                if start >= 3 and end == start + 1 and [t.value for t in tokens[start - 3 : end]] == [
+                    "http", ".", "Client", "{",
+                ]:
+                    pos = tokens[start].end
+                    edits.append(_SpanEdit(pos, pos, "Timeout: 30 * time.Second", "go http.Client timeout"))
         return _apply_non_overlapping(raw_src, edits)
 
-    has_gpt63 = any(tok.kind == "STR" and "gpt-6.3" in tok.str_value.lower() for tok in tokens)
-    has_responses = any(
-        i + 2 < len(tokens)
-        and tokens[i].value == "responses"
-        and tokens[i + 1].value == "."
-        and tokens[i + 2].value == "create"
-        for i in range(len(tokens))
-    )
-    has_claude = any(tok.kind == "STR" and tok.str_value.lower().startswith("claude-") for tok in tokens)
-
-    for i, tok in enumerate(tokens):
-        if allow_model_migrations and tok.kind == "IDENT" and tok.value == "model":
-            if i + 2 < len(tokens) and tokens[i + 1].value == ":" and tokens[i + 2].kind == "STR":
-                repl_m = SAFE_AUTO_MODEL_MIGRATIONS.get(tokens[i + 2].str_value.strip().lower())
-                if repl_m is not None:
-                    lit = tokens[i + 2]
-                    quote = raw_src[lit.start] if raw_src[lit.start] in ('"', "'", "`") else '"'
-                    edits.append(_SpanEdit(lit.start, lit.end, f"{quote}{repl_m}{quote}", "opt-in model migration"))
-        if has_gpt63 and tok.kind == "IDENT" and tok.value == "service_tier":
-            if i + 2 < len(tokens) and tokens[i + 1].value == ":" and tokens[i + 2].kind == "STR" and tokens[i + 2].str_value == "ultrafast":
-                lit = tokens[i + 2]
-                quote = raw_src[lit.start] if raw_src[lit.start] in ('"', "'", "`") else '"'
-                edits.append(_SpanEdit(lit.start, lit.end, f"{quote}fast{quote}", "ultrafast->fast"))
-        if has_responses and tok.kind == "IDENT" and tok.value == "max_tokens":
-            if i + 1 < len(tokens) and tokens[i + 1].value == ":":
-                edits.append(_SpanEdit(tok.start, tok.end, "max_output_tokens", "max_tokens->max_output_tokens"))
-        if has_claude and tok.kind == "IDENT" and tok.value == "output_format":
-            if i + 2 < len(tokens) and tokens[i + 1].value == ":":
-                depth = 0
-                j = i + 2
-                expr_start = tokens[j].start
-                expr_end = tokens[j].end
-                while j < len(tokens):
-                    cur = tokens[j]
-                    if cur.kind == "PUNCT" and cur.value in ("{", "[", "("):
-                        depth += 1
-                    elif cur.kind == "PUNCT" and cur.value in ("}", "]", ")"):
-                        if depth == 0:
-                            break
-                        depth -= 1
-                    elif cur.kind == "PUNCT" and cur.value in (",", ";") and depth == 0:
-                        break
-                    expr_end = cur.end
-                    j += 1
-                inner = raw_src[expr_start:expr_end]
-                edits.append(_SpanEdit(tok.start, expr_end, f"output_config: {{ format: {inner} }}", "output_format->output_config"))
-
+    for start in pairs:
+        if tokens[start].value != "{":
+            continue
+        receiver = request_kind(tokens, start)
+        if not receiver:
+            continue
+        fields = _object_fields(tokens, start, pairs)
+        model = _literal_field(tokens, fields, "model")
+        model_id = model.str_value.lower().strip() if model else ""
+        if receiver == "messages" and not model_id.startswith("claude-"):
+            continue
+        if allow_model_migrations and model is not None:
+            replacement = SAFE_AUTO_MODEL_MIGRATIONS.get(model_id)
+            if replacement:
+                edits.append(_SpanEdit(model.start, model.end, _rename(model, replacement), "opt-in model migration"))
+                model_id = replacement
+        tier = _literal_field(tokens, fields, "service_tier")
+        if normalize_model_key(model_id) in GPT63_MODELS and tier is not None and tier.str_value == "ultrafast":
+            edits.append(_SpanEdit(tier.start, tier.end, _rename(tier, "fast"), "ultrafast->fast"))
+        if receiver == "responses" and "max_tokens" in fields and "max_output_tokens" not in fields:
+            key = tokens[fields["max_tokens"][0]]
+            edits.append(_SpanEdit(key.start, key.end, _rename(key, "max_output_tokens"), "output limit"))
+        if receiver == "messages" and "output_format" in fields and "output_config" not in fields:
+            first, last = fields["output_format"]
+            key = tokens[first]
+            value_start, value_end = tokens[first + 2].start, tokens[last].end
+            separator = raw_src[key.end:value_start]
+            value = raw_src[value_start:value_end]
+            updated = f"{_rename(key, 'output_config')}{separator}{{ format: {value} }}"
+            edits.append(_SpanEdit(key.start, value_end, updated, "output_config.format"))
     return _apply_non_overlapping(raw_src, edits)
 
 
@@ -347,37 +412,42 @@ def run_codemods(
     apply_changes: bool = False,
     *,
     allow_model_migrations: bool = False,
+    root_dir: Path | None = None,
 ) -> list[CodemodPatch]:
     """Generate diffs (and optionally write updated files in-place) for codemod matches."""
     patches: list[CodemodPatch] = []
     for raw_file in target_files:
         try:
             raw_bytes = raw_file.read_bytes()
-            raw_src = raw_bytes.decode("utf-8")
-        except (OSError, UnicodeDecodeError):
+            raw_src = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
             continue
-        newline_style = "\r\n" if "\r\n" in raw_src else "\n"
-        norm_src = raw_src.replace("\r\n", "\n")
-        updated_norm, change_count = transform_source(
-            norm_src,
+        label = portable_path(raw_file.as_posix(), root_dir or Path.cwd())
+        updated, change_count = transform_source(
+            raw_src,
             raw_file.as_posix(),
             allow_model_migrations=allow_model_migrations,
         )
-        if change_count <= 0 or updated_norm == norm_src:
+        if change_count <= 0 or updated == raw_src:
             continue
-        final_src = updated_norm.replace("\n", newline_style) if newline_style == "\r\n" else updated_norm
+        final_src = updated
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            final_src = "\ufeff" + final_src
         diff_lines = difflib.unified_diff(
-            norm_src.splitlines(keepends=True),
-            updated_norm.splitlines(keepends=True),
-            fromfile=f"a/{raw_file.as_posix()}",
-            tofile=f"b/{raw_file.as_posix()}",
+            raw_src.replace("\r\n", "\n").splitlines(keepends=True),
+            updated.replace("\r\n", "\n").splitlines(keepends=True),
+            fromfile=f"a/{label}",
+            tofile=f"b/{label}",
         )
-        diff_text = "".join(diff_lines)
+        diff_text = "".join(
+            line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+            for line in diff_lines
+        )
         if apply_changes:
             raw_file.write_bytes(final_src.encode("utf-8"))
         patches.append(
             CodemodPatch(
-                file_path=raw_file.as_posix(),
+                file_path=label,
                 changes=change_count,
                 diff=diff_text,
                 updated_source=final_src,

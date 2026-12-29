@@ -9,19 +9,12 @@ from agent_preflight.attack_chains import AttackChain
 from agent_preflight.inventory import InventoryReport
 from agent_preflight.models import TOOL_VERSION, ScanReport
 from agent_preflight.owasp_asi import AsiPosture, map_rule_to_asi
+from agent_preflight.reporting import portable_path
+from agent_preflight.triage import limit_details, summarize_rules
 
 
 def _esc(raw_val: object) -> str:
     return html.escape(str(raw_val), quote=True)
-
-
-def _rel_display(file_label: str, repo_root: Path | None) -> str:
-    if repo_root is not None:
-        try:
-            return Path(file_label).resolve().relative_to(repo_root.resolve()).as_posix()
-        except (ValueError, OSError):
-            pass
-    return file_label.replace("\\", "/")
 
 
 def render_html_report(
@@ -31,8 +24,11 @@ def render_html_report(
     chains: list[AttackChain] | None = None,
     posture: AsiPosture | None = None,
     repo_root: Path | None = None,
+    limit: int = 0,
 ) -> str:
     """Render a strictly escaped, offline HTML5 report with inline CSS only."""
+    details = limit_details(report, limit)
+    date_txt = f" &middot; Policy date {_esc(inventory.reference_date)}" if inventory and inventory.reference_date else ""
     earliest_txt = "None"
     if inventory is not None and inventory.earliest_breakage is not None:
         eb = inventory.earliest_breakage
@@ -64,7 +60,11 @@ def render_html_report(
                 f"<ol class='chain-steps'>{steps_html}</ol>"
                 f"<div class='rem'><strong>Fix:</strong> {_esc(ch.remediation)}</div></div>"
             )
-        chains_section = f"<section><h2>Synthesized Attack Chains ({len(chains)})</h2>{''.join(cards)}</section>"
+        chains_section = (
+            f"<section><h2>Synthesized Attack Chains ({len(chains)})</h2>"
+            "<p>These findings occur in the same scan. Check whether they share a reachable path.</p>"
+            f"{''.join(cards)}</section>"
+        )
 
     asi_section = ""
     if posture is not None:
@@ -86,15 +86,31 @@ def render_html_report(
             f"<tbody>{''.join(a_rows)}</tbody></table></section>"
         )
 
+    rule_section = ""
+    if report.findings:
+        rows = "".join(
+            f"<tr><td><code>{_esc(r.rule_id)}</code></td><td>{r.errors}</td><td>{r.warnings}</td>"
+            f"<td>{r.notes}</td><td>{r.files}</td><td><code>{_esc(r.example)}</code></td></tr>"
+            for r in summarize_rules(report)
+        )
+        rule_section = (
+            "<section><h2>Findings by rule</h2>"
+            "<table><thead><tr><th>Rule</th><th>Errors</th><th>Warnings</th><th>Notes</th>"
+            f"<th>Files</th><th>Example</th></tr></thead><tbody>{rows}</tbody></table></section>"
+        )
+    limit_notice = (
+        f"<p>Showing {details.total_count} of {report.total_count} findings. Totals include all findings.</p>"
+        if details.truncated_count else ""
+    )
     finding_rows: list[str] = []
-    for item in report.findings:
-        rel_p = _rel_display(item.file_path, repo_root)
+    for item in details.findings:
+        rel_p = portable_path(item.file_path, repo_root)
         sev_cls = f"sev-{item.severity.value}"
         asi_tags = " ".join(f"<span class='badge asi'>{_esc(a)}</span>" for a in map_rule_to_asi(item.rule_id))
         flow_html = ""
         if item.taint_hops:
             steps = " &rarr; ".join(
-                f"<code>{_esc(Path(h.file_path).name)}:{h.line}({_esc(h.symbol)})</code>"
+                f"<code>{_esc(portable_path(h.file_path, repo_root))}:{h.line}({_esc(h.symbol)})</code>"
                 for h in item.taint_hops
             )
             flow_html = f"<div class='flow'><strong>Flow:</strong> {steps}</div>"
@@ -165,6 +181,7 @@ def render_html_report(
         ".chain-card{background:#fff;border:1px solid #fecaca;border-left:4px solid #dc2626;border-radius:8px;padding:.9rem 1.1rem;margin-bottom:.75rem}\n"
         ".chain-head{margin-bottom:.35rem}.chain-why{margin:.2rem 0 .5rem;color:#374151;font-size:.9rem}\n"
         ".chain-steps{margin:.25rem 0 .5rem;padding-left:1.3rem;font-size:.88rem}\n"
+        "section{overflow-x:auto}td code,.rem,.kpi{overflow-wrap:anywhere}tr{break-inside:avoid}\n"
         "table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden}\n"
         "th,td{padding:.6rem .75rem;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top;font-size:.9rem}\n"
         "th{background:#f3f4f6;font-size:.78rem;text-transform:uppercase;color:#374151}\n"
@@ -178,17 +195,23 @@ def render_html_report(
         ".flow,.rem{margin-top:.3rem;font-size:.83rem;color:#374151}\n"
         ".empty{background:#dcfce7;color:#166534;padding:1rem;border-radius:8px;font-weight:600}\n"
         "</style></head><body>\n"
-        f"<h1>agent-preflight</h1><p class='sub'>Offline Audit Report &middot; v{_esc(TOOL_VERSION)}</p>\n"
+        f"<h1>agent-preflight</h1><p class='sub'>Offline Audit Report &middot; v{_esc(TOOL_VERSION)}{date_txt}</p>\n"
         "<div class='kpis'>"
         f"<div class='kpi'><div class='label'>Files Scanned</div><div class='value'>{report.files_scanned}</div></div>"
         f"<div class='kpi'><div class='label'>Errors</div><div class='value'>{report.error_count}</div></div>"
         f"<div class='kpi'><div class='label'>Warnings</div><div class='value'>{report.warning_count}</div></div>"
+        f"<div class='kpi'><div class='label'>Notes</div><div class='value'>{report.note_count}</div></div>"
         f"{score_kpi}"
         f"<div class='kpi'><div class='label'>Earliest Retirement</div><div class='value' style='font-size:.95rem'>{_esc(earliest_txt)}</div></div>"
         "</div>\n"
+        f"<p class='sub'>{report.suppressed_count - report.baseline_suppressed_count} inline suppressions &middot; "
+        f"{report.baseline_suppressed_count} baseline matches &middot; {report.expired_suppressions} expired &middot; "
+        f"{sum(report.path_filtered.values())} filtered by path &middot; "
+        f"{sum(report.path_downgraded.values())} downgraded by path</p>\n"
+        f"{rule_section}\n"
         f"{chains_section}\n"
         f"{asi_section}\n"
-        f"<section><h2>Findings ({report.total_count})</h2>{findings_section}</section>\n"
+        f"<section><h2>Findings ({report.total_count})</h2>{limit_notice}{findings_section}</section>\n"
         f"{bom_section}\n"
         "</body></html>\n"
     )

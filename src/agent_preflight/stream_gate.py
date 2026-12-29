@@ -96,22 +96,39 @@ class StreamToolCallGate:
             raise StreamTruncationError("Streamed tool-call arguments exceeded max buffer limit.")
         buf.parts.append(chunk)
 
+    def _feed_response_call(self, event: Mapping[str, object], event_type: str) -> None:
+        """Join Responses argument deltas by item ID and return the caller-facing call ID."""
+        raw_item = event.get("item")
+        item = raw_item if isinstance(raw_item, dict) else {}
+        if event_type.startswith("response.output_item."):
+            if item.get("type") not in (None, "function_call"):
+                return
+        call_id = event.get("call_id") or item.get("call_id")
+        item_id = event.get("item_id") or item.get("id") or call_id or "default"
+        slot = self._slot(str(item_id))
+        if call_id:
+            slot.call_id = str(call_id)
+        name = item.get("name") or event.get("name")
+        if name:
+            slot.name = str(name)
+        if event_type == "response.function_call_arguments.delta":
+            self._append(slot, str(event.get("delta", "")))
+        elif not slot.parts:
+            arguments = event.get("arguments", item.get("arguments"))
+            if isinstance(arguments, str) and arguments:
+                self._append(slot, arguments)
+
     def feed(self, raw_event: Mapping[str, object]) -> None:
         """Ingest a single parsed SSE/stream event dictionary."""
         ev_type = str(raw_event.get("type", "") or "")
 
         # OpenAI Responses API events
-        if ev_type in ("response.output_item.added", "response.function_call_arguments.delta", "response.function_call_arguments.done"):
+        if ev_type in (
+            "response.output_item.added", "response.output_item.done",
+            "response.function_call_arguments.delta", "response.function_call_arguments.done",
+        ):
             self._provider = "openai-responses"
-            item_id = str(raw_event.get("item_id") or raw_event.get("call_id") or "default")
-            slot = self._slot(item_id)
-            item_obj = raw_event.get("item")
-            if isinstance(item_obj, dict) and item_obj.get("name"):
-                slot.name = str(item_obj["name"])
-            if ev_type == "response.function_call_arguments.delta":
-                self._append(slot, str(raw_event.get("delta", "")))
-            elif ev_type == "response.function_call_arguments.done" and not slot.parts:
-                self._append(slot, str(raw_event.get("arguments", "")))
+            self._feed_response_call(raw_event, ev_type)
             return
 
         if ev_type in _TERMINAL_RESPONSES_TYPES:
@@ -128,6 +145,8 @@ class StreamToolCallGate:
                 slot = self._slot(idx_key)
                 slot.call_id = str(blk.get("id", idx_key))
                 slot.name = str(blk.get("name", ""))
+                if blk.get("input"):
+                    self._append(slot, json.dumps(blk["input"]))
                 return
             delta = raw_event.get("delta")
             if ev_type == "content_block_delta" and isinstance(delta, dict) and delta.get("type") == "input_json_delta":

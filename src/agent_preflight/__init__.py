@@ -95,7 +95,9 @@ from agent_preflight.sarif import (
     sarif_to_json,
     validate_codex_csv,
     validate_codex_findings_json,
+    validate_sarif_report,
 )
+from agent_preflight.scan import scan_files
 from agent_preflight.stream_gate import (
     McpPolicyError,
     McpToolFirewall,
@@ -111,6 +113,7 @@ from agent_preflight.structured_data import (
     parse_toml,
     parse_yaml_lite,
 )
+from agent_preflight.triage import RuleSummary, apply_baseline, build_baseline, format_summary, summarize_rules
 
 __version__ = TOOL_VERSION
 
@@ -145,6 +148,7 @@ __all__ = [
     "RULE_TO_ASI_MAP",
     "ReportDiffResult",
     "RuleMetadata",
+    "RuleSummary",
     "SAFE_AUTO_MODEL_MIGRATIONS",
     "SARIF_SCHEMA_URL",
     "SARIF_VERSION",
@@ -160,7 +164,9 @@ __all__ = [
     "ULTRAFAST_DOUBLING_DATE",
     "YamlDocument",
     "__version__",
+    "apply_baseline",
     "audit_mcp_snapshots",
+    "build_baseline",
     "build_codex_csv",
     "build_codex_findings_json",
     "build_cyclonedx_aibom",
@@ -182,6 +188,7 @@ __all__ = [
     "format_markdown_pr",
     "format_mcp_audit_markdown",
     "format_report_diff_markdown",
+    "format_summary",
     "guard_tool_stream",
     "has_unicode_tag_smuggling",
     "infer_model_provider",
@@ -201,13 +208,16 @@ __all__ = [
     "run_codemods",
     "sarif_to_json",
     "scan_extra_language_source",
+    "scan_files",
     "scan_harness_source",
     "scan_manifest_source",
     "scan_mcp_dependency_manifest",
     "scan_python_mcp_dependencies",
+    "summarize_rules",
     "transform_source",
     "validate_codex_csv",
     "validate_codex_findings_json",
     "validate_cyclonedx_aibom",
+    "validate_sarif_report",
     "verify_lockfile",
 ]

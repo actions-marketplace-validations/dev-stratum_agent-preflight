@@ -295,6 +295,31 @@ def extract_finetune_base_model(model_name: str) -> str | None:
     return parts[1].strip().lower()
 
 
+_REPORT_ROUTE = re.compile(
+    r"(?:(https?://api\.anthropic\.com(?::[0-9]+)?)/|/?)(?:v1/)?"
+    r"organizations/(?:usage|cost)_report(?:[/?#][^\s'\";]*)?",
+    re.IGNORECASE,
+)
+
+
+_OPENAI_ROUTE = re.compile(r"(?:https?://api\.openai\.com(?::[0-9]+)?)?(/v1/[^\s?#]+)(?:[?#][^\s]*)?")
+
+
+def retired_route(value: str) -> str | None:
+    """Accept literal provider URLs and relative endpoint paths with segment boundaries."""
+    match = _OPENAI_ROUTE.fullmatch(value.strip())
+    if match is None:
+        return None
+    path = match.group(1)
+    return next((ep for ep in RETIRED_API_ENDPOINTS if path == ep or path.startswith(ep + "/")), None)
+
+
+def is_anthropic_report_endpoint(value: str, *, provider_context: bool) -> bool:
+    """Use provider context for relative routes only, never for another service's URL."""
+    match = _REPORT_ROUTE.fullmatch(value.strip())
+    return match is not None and (bool(match.group(1)) or provider_context)
+
+
 def is_anthropic_model(model_name: str) -> bool:
     """Return True when the model identifier belongs to Anthropic Claude."""
     return model_name.strip().lower().startswith("claude-")
