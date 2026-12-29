@@ -38,6 +38,7 @@ from agent_preflight.rules import (
     MODEL_RETIREMENTS,
     RULES,
     has_unicode_tag_smuggling,
+    is_non_production_path,
     resolve_retirement_status,
 )
 from agent_preflight.sarif import (
@@ -242,6 +243,7 @@ def _execute_scan(
     only_rules: set[str] | None = None,
     hunk_filter: dict[str, set[int]] | None = None,
     verify_deny_diff: str = "",
+    strict_paths: bool = False,
 ) -> ScanReport:
     dis = disabled or set()
     only = only_rules or set()
@@ -301,9 +303,29 @@ def _execute_scan(
             file_findings = scan_manifest_source(raw_src, file_label)
 
         suppressed_total += file_suppressed
+        try:
+            rel_check = tgt.resolve().relative_to(base_dir.resolve()).as_posix()
+        except ValueError:
+            rel_check = tgt.name
+        non_prod = (not strict_paths) and is_non_production_path(rel_check)
         for item in file_findings:
             if item.rule_id in dis or (only and item.rule_id not in only):
                 continue
+            if non_prod:
+                if item.rule_id in ("APF102", "APF103", "APF104", "APF203", "APF305"):
+                    continue
+                if item.rule_id == "APF306" and "CVE-" not in item.message:
+                    continue
+                if item.rule_id == "APF302":
+                    item = Finding(
+                        rule_id=item.rule_id, severity=Severity.NOTE, category=item.category,
+                        message=item.message, file_path=item.file_path, line=item.line,
+                        column=item.column, end_line=item.end_line, snippet=item.snippet,
+                        remediation=item.remediation, cwe_id=item.cwe_id, confidence=item.confidence,
+                        taint_hops=item.taint_hops, reachability=item.reachability,
+                        uncertainty="Inside test/example/fixture path; confirm this is not a real credential.",
+                        verify_command=item.verify_command, evidence=item.evidence,
+                    )
             if hunk_filter is not None:
                 try:
                     rel_p = tgt.resolve().relative_to(base_dir.resolve()).as_posix()
@@ -619,6 +641,7 @@ def _build_scan_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-model-migrations", action="store_true")
     parser.add_argument("--verify-codex-schema", action="store_true")
     parser.add_argument("--no-config", action="store_true", help="Ignore .preflight.json discovery.")
+    parser.add_argument("--strict-paths", action="store_true", help="Keep noisy production rules active inside tests/, examples/, benches/, and fixtures/.")
     return parser
 
 
@@ -674,6 +697,7 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
         targets, base_dir, custom_retirements,
         disabled=disabled, only_rules=only_rules, hunk_filter=hunk_filter,
         verify_deny_diff=opts.verify_deny_diff,
+        strict_paths=bool(opts.strict_paths),
     )
 
     baseline_path = opts.baseline or str(cfg.get("baseline", "") or "")

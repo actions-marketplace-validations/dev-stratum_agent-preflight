@@ -2,6 +2,13 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.6.2] - 2026-12-29
+
+### Changed
+- **Real-world false-positive tuning from 49-repo OSS audit**: Added `is_non_production_path()` (using repo-relative paths so temp directories are never misclassified) and **`--strict-paths`** to `cli.py`.
+- Default CLI scans now filter noisy production-only rules inside `tests/`, `test/`, `__tests__/`, `benches/`, `examples/`, `fixtures/`, `mocks/`, `testdata/`, and `*_test.*`/`*.test.*`/`*.spec.*` (`APF102`–`APF104`, `APF203`, `APF305`, and non-CVE `APF306`) and soften `APF302` there to a `NOTE` with an uncertainty label — while keeping all `CVE-*` advisories at full `ERROR` severity everywhere.
+- Added regression tests in `tests/test_v062_fp_tuning.py`.
+
 ## [0.6.1] - 2026-12-28
 
 ### Fixed

@@ -77,6 +77,7 @@ from agent_preflight.rules import (
     infer_model_provider,
     is_always_on_thinking_claude,
     is_anthropic_model,
+    is_non_production_path,
     resolve_retirement_status,
 )
 from agent_preflight.sarif import (
@@ -179,6 +180,7 @@ __all__ = [
     "infer_model_provider",
     "is_always_on_thinking_claude",
     "is_anthropic_model",
+    "is_non_production_path",
     "is_extra_lang_target",
     "is_harness_target",
     "is_manifest_target",

@@ -316,6 +316,29 @@ def is_known_model_id(model_name: str) -> bool:
     return infer_model_provider(model_name) != "unknown"
 
 
+_NON_PROD_DIRS: frozenset[str] = frozenset({
+    "tests", "test", "__tests__", "spec", "specs", "benches",
+    "examples", "example", "fixtures", "fixture", "mocks", "mock", "testdata",
+})
+_NON_PROD_SUFFIXES: tuple[str, ...] = (
+    "_test.py", "_test.go", "_test.rs",
+    ".test.ts", ".test.tsx", ".test.js",
+    ".spec.ts", ".spec.tsx", ".spec.js",
+)
+
+
+def is_non_production_path(rel_posix: str) -> bool:
+    """Return True when a repo-relative POSIX path belongs to tests, benches, examples, or fixtures."""
+    norm = rel_posix.replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = [seg.lower() for seg in norm.split("/")]
+    if any(seg in _NON_PROD_DIRS for seg in parts[:-1]):
+        return True
+    leaf = parts[-1]
+    return leaf.startswith("test_") or leaf.endswith(_NON_PROD_SUFFIXES)
+
+
 def is_rule_table_name(target_name: str) -> bool:
     """Return True when an assignment target looks like a rule or catalog table."""
     upper = target_name.upper()
