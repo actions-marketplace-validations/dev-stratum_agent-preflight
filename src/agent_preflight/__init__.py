@@ -30,6 +30,8 @@ from agent_preflight.inventory import (
     format_inventory_markdown,
 )
 from agent_preflight.manifest_scanner import (
+    MCP_PACKAGE_ADVISORIES,
+    check_mcp_package_advisories,
     check_vulnerable_mcp_ts_sdk,
     is_manifest_target,
     scan_manifest_source,
@@ -130,6 +132,7 @@ __all__ = [
     "FunctionSummary",
     "InventoryReport",
     "LockVerificationResult",
+    "MCP_PACKAGE_ADVISORIES",
     "McpAuditReport",
     "McpPolicyError",
     "McpServerEntry",
@@ -162,6 +165,7 @@ __all__ = [
     "build_inventory",
     "build_lockfile",
     "build_sarif_report",
+    "check_mcp_package_advisories",
     "check_vulnerable_mcp_ts_sdk",
     "check_deleted_deny_rules",
     "compute_asi_posture",

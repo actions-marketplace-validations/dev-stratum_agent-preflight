@@ -7,7 +7,7 @@ import re
 from datetime import date
 from pathlib import Path
 
-from agent_preflight.manifest_scanner import check_vulnerable_mcp_ts_sdk, scan_manifest_source
+from agent_preflight.manifest_scanner import check_mcp_package_advisories, scan_manifest_source
 from agent_preflight.models import Category, Finding, Severity
 from agent_preflight.rules import match_retired_model
 from agent_preflight.structured_data import parse_yaml_lite
@@ -340,15 +340,16 @@ def _scan_continue_mcp_array(raw_list: list[object], raw_lines: list[str], file_
                         file_path=file_label, line=_line_of(raw_lines, pkg), snippet=f"{cmd} {' '.join(args_list)}"[:120],
                         remediation="Pin an exact version (e.g. pkg@1.2.3).", cwe_id="CWE-1357", confidence="high", reachability="config",
                     ))
-                elif pkg.lower().startswith("@modelcontextprotocol/sdk@"):
-                    ver_part = pkg.rsplit("@", 1)[1]
-                    is_vuln, is_range = check_vulnerable_mcp_ts_sdk(ver_part)
-                    if is_vuln:
+                elif "==" in pkg or (pkg.count("@") >= 1 and not pkg.startswith("@") or pkg.count("@") >= 2):
+                    pkg_name, ver_part = pkg.split("==", 1) if "==" in pkg else pkg.rsplit("@", 1)
+                    adv_hit = check_mcp_package_advisories(pkg_name, ver_part)
+                    if adv_hit is not None:
+                        cve_id, detail, remediation, cwe_id, is_range = adv_hit
                         out.append(Finding(
                             rule_id="APF306", severity=Severity.WARNING if is_range else Severity.ERROR, category=Category.SECURITY,
-                            message=f"CVE-2026-160880 (CVSS 8.7): Continue MCP server '{srv_name}' uses vulnerable @modelcontextprotocol/sdk@{ver_part}.",
+                            message=f"{cve_id} ({detail}): Continue MCP server '{srv_name}' uses vulnerable {pkg_name}@{ver_part}.",
                             file_path=file_label, line=_line_of(raw_lines, pkg), snippet=pkg[:120],
-                            remediation="Upgrade @modelcontextprotocol/sdk to >=1.30.1 (1.x) or >=2.1.0 (2.x).", cwe_id="CWE-770", confidence="high", reachability="config",
+                            remediation=remediation, cwe_id=cwe_id, confidence="high", reachability="config",
                         ))
         url_val = str(entry.get("url", "") or "").strip()
         if url_val and _NON_LOOPBACK_HTTP_RE.match(url_val):

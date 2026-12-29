@@ -2,6 +2,18 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.6.3] - 2026-12-29
+
+### Added
+- **Data-driven `MCP_PACKAGE_ADVISORIES` table (`manifest_scanner.py`, `harness_scanner.py`)** covering `package.json`, `npx`/`uvx` MCP manifests, and Continue array-form `mcpServers`:
+  - **`CVE-2026-160880`** (Dec 28, 2026 — CVSS 8.7): `@modelcontextprotocol/sdk` (`1.10.0 <= v < 1.30.1`, `2.0.0 <= v < 2.1.0`).
+  - **`CVE-2026-161558`** (Dec 29, 2026 — CVSS 8.7): `@gongrzhe/server-gmail-autoauth-mcp` / `gmail-mcp-server` (`1.1.10`–`1.1.11` path traversal).
+  - **`CVE-2026-161559`** (Dec 29, 2026 — CVSS 7.3): `godot-mcp` (`<= 0.1.1` unsafe reflection RCE).
+  - **`CVE-2026-125271`** (AWS 2026-176): `awslabs.aws-api-mcp-server` (`0.2.13 <= v < 1.5.1` policy bypass).
+- **Claude Code `sandbox.enabled: false` check (`APF307` ERROR)** in `.claude/settings*.json` (noting Dec 22 `resumption-2026-10-08` beta and Jan 5, 2027 experimental advisor sunset).
+- Linked the published GitHub Marketplace listing (`https://github.com/marketplace/actions/agent-preflight-security-gate`) in `README.md`.
+- Added regression tests in `tests/test_v063_dec29_cves.py`.
+
 ## [0.6.2] - 2026-12-29
 
 ### Changed

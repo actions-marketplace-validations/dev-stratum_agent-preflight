@@ -22,7 +22,7 @@ Runs 100% offline on the Python 3.10+ standard library, with matching zero-depen
 ## Quickstart
 
 ```bash
-pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.6.2
+pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.6.3
 
 agent-preflight doctor                                     # Verify runtime, rules, parity & schemas
 agent-preflight posture --format markdown .                # OWASP ASI01-ASI10 score + attack chains
@@ -37,7 +37,7 @@ agent-preflight --bundle-out audit-bundle --fail-on none . # All 7 offline audit
 | `APF001`–`APF009` | `ASI02`, `ASI03`, `ASI04`, `ASI06`, `ASI08`, `ASI10` | Date-aware OpenAI (2025–2027: `dall-e-2`/`3`, `ft:` fine-tunes, `/v1/fine_tuning/jobs`, `/v1/audio/translations`, Jan 14 `gpt-4o`/`4.1`, Jan 20 audio/realtime batch, `gpt-6.3-astra` persistent reasoning + `clock` tool, `gpt-6.2-cyber`, `gpt-live-1.2`) and Anthropic (`claude-sonnet-4-5`, `claude-opus-4-5`, `claude-opus-5-6` / `claude-sonnet-5-6` always-on thinking, `between_tools` / `budget_tokens` 400s, `schema_enforcement_failed`, `thinking_delta` keepalives, `claude-haiku-5-5` 100K 5x cliff, stale `anthropic-beta` headers, API `2026-10-21`), GPT-6.2/6.3 uncached `instructions`, `ultrafast` doubling (`2027-03-01`), >272K context cliff, Agents SDK / `codex_tool` / `claude-agent-sdk` |
 | `APF101`–`APF104` | `ASI08`, `ASI09`, `ASI10` | Missing or unbounded HTTP timeouts, swallowed errors, non-abstract stubs, unbounded agent loops, Rust `.unwrap()`/`.expect()` outside `#[cfg(test)]` |
 | `APF201`–`APF204` | `ASI02`, `ASI05`, `ASI07` | Polyglot cross-file and intra-procedural taint (Python, TS/JS, Go, Rust) + Java/C# sinks for CWE-78, CWE-94/89, CWE-22, and CWE-918 with multi-file SARIF `codeFlows` |
-| `APF301`–`APF308` | `ASI01`–`ASI07`, `ASI09` | Unpinned `npx`/`uvx` MCP servers, hardcoded secrets, over-broad roots & shell wrappers, GitHub Actions `pull_request_target` / script injection / mutable refs, Skill prompt injection & hidden Unicode, MCP `2026-07-28` (removed RPCs, `Mcp-Session-Id`/SSE, DCR without CIMD, missing RFC 9207 `iss`, unverified `requestState`, token passthrough, `CVE-2026-160880` `@modelcontextprotocol/sdk` check), coding-agent state & policy shield (`.claude/settings.local.json`, `codex.toml` / `requirements.toml` `deny_read`, `CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1`, HTML comments, Unicode Tag `U+E0000`–`U+E007F`, frontmatter `allowed-tools`), and Skill scripts / Dockerfiles |
+| `APF301`–`APF308` | `ASI01`–`ASI07`, `ASI09` | Unpinned `npx`/`uvx` MCP servers, hardcoded secrets, over-broad roots & shell wrappers, GitHub Actions `pull_request_target` / script injection / mutable refs, Skill prompt injection & hidden Unicode, MCP `2026-07-28` (removed RPCs, `Mcp-Session-Id`/SSE, DCR without CIMD, missing RFC 9207 `iss`, unverified `requestState`, token passthrough, `CVE-2026-160880` / `161558` / `161559` / `125271` MCP advisories), coding-agent state & policy shield (`.claude/settings.local.json`, `sandbox.enabled: false`, `codex.toml` / `requirements.toml` `deny_read`, `CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1`, HTML comments, Unicode Tag `U+E0000`–`U+E007F`, frontmatter `allowed-tools`), and Skill scripts / Dockerfiles |
 
 ## Key Capabilities
 
@@ -45,7 +45,7 @@ agent-preflight --bundle-out audit-bundle --fail-on none . # All 7 offline audit
 - **OWASP Agentic Top 10 (2026) posture**: Maps all 25 rules to `ASI01`–`ASI10` with a deterministic 0–100 score and letter grade (`A`–`F`).
 - **CycloneDX 1.6 AI-BOM**: Generates reproducible, schema-validated `aibom.cdx.json` without reading secret values.
 - **7-artifact offline bundle**: `--bundle-out` writes `report.html` (zero-CDN, zero-script, XSS-escaped), `report.sarif`, `codex-findings.csv`, `codex-findings.json`, `ai-bom.md`, `aibom.cdx.json`, and `owasp-asi-scorecard.md`.
-- **Low-noise triage**: Expiring owner suppressions (`# preflight: ignore[APF001] owner=@team expires=2027-01-14`), early-return sanitizer narrowing, dict-unpack propagation, `.gitignore` + `.preflightignore`, `--only-rules`, `--max-findings`, hunk-level `--diff`/`--staged`, `--baseline`, and `diff-reports`.
+- **Low-noise triage**: Expiring owner suppressions (`# preflight: ignore[APF001] owner=@team expires=2027-01-14`), early-return sanitizer narrowing, dict-unpack propagation, `.gitignore` + `.preflightignore`, default non-production path filtering (`--strict-paths` to enforce in tests/examples), `--only-rules`, `--max-findings`, hunk-level `--diff`/`--staged`, `--baseline`, and `diff-reports`.
 - **Integrity & migrations**: SHA-256 LF-normalized lockfiles (`lock`/`verify-lock`), `--verify-deny-diff`, multi-turn `audit-mcp` snapshot verifier, and span-accurate AST/token codemods (`--fix-dry-run` / `--fix`, opt-in `--allow-model-migrations`).
 
 ## Native Zero-Dependency Runtime SDKs
@@ -59,8 +59,10 @@ See [`sdks/README.md`](sdks/README.md) for usage and test commands. All 4 runtim
 
 ## GitHub Action & Codex Security Interoperability
 
+Published on GitHub Marketplace: https://github.com/marketplace/actions/agent-preflight-security-gate
+
 ```yaml
-- uses: dev-stratum/agent-preflight@v0.6.2
+- uses: dev-stratum/agent-preflight@v0.6.3
   with:
     paths: "."
     format: "sarif"
@@ -132,7 +134,7 @@ agent-preflight doctor
 ```yaml
 repos:
   - repo: https://github.com/dev-stratum/agent-preflight
-    rev: v0.6.2
+    rev: v0.6.3
     hooks:
       - id: agent-preflight
 ```
