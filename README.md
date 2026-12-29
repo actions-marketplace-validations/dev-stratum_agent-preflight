@@ -15,14 +15,14 @@ Runs 100% offline on the Python 3.10+ standard library, with matching zero-depen
 | Area | Coverage |
 | :--- | :--- |
 | **Source languages** | Python, TypeScript/TSX/JavaScript, Go, Rust, Shell/Bash, Dockerfile, Java, C# |
-| **13 Agent Harnesses & CI** | Codex CLI, Claude Code, OpenCode (`permission` wildcards), Gemini CLI / Antigravity (`settings.json`, `GEMINI.md`), GitHub Copilot (`.github/copilot-instructions.md`), Cursor, Windsurf / Devin, Cline, Roo Code (`.roomodes`), Aider (`.aider.conf.yml`), Continue (array `mcpServers`), VS Code, OpenClaw, MCP `2026-07-28`, and GitHub Actions YAML |
+| **13 Agent Harnesses & CI** | Codex CLI, Claude Code, OpenCode (`permission` wildcards), Gemini CLI / Antigravity (`settings.json`, `GEMINI.md`), GitHub Copilot (`.github/copilot-instructions.md`), Cursor, Windsurf / Devin, Cline, Roo Code (`.roomodes`, `.roo/rules/*`), Aider (`.aider.conf.yml`), Continue (`config.yaml`/`config.json`, array `mcpServers`), Codex (`AGENTS.override.md`), VS Code, OpenClaw, MCP `2026-07-28`, and GitHub Actions YAML |
 | **Standards & exports** | SARIF 2.1.0, live `openai/codex-security` 13-col CSV & v1.0 JSON, CycloneDX 1.6 AI-BOM, OWASP Agentic Top 10 (2026) `ASI01`–`ASI10`, offline HTML, Markdown PR |
 | **Runtime guardrails** | `StreamToolCallGate` & `McpToolFirewall` across Python, TypeScript, Go, and Rust (see [`sdks/`](sdks/README.md)) |
 
 ## Quickstart
 
 ```bash
-pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.6.0
+pip install git+https://github.com/dev-stratum/agent-preflight.git@v0.6.1
 
 agent-preflight doctor                                     # Verify runtime, rules, parity & schemas
 agent-preflight posture --format markdown .                # OWASP ASI01-ASI10 score + attack chains
@@ -60,7 +60,7 @@ See [`sdks/README.md`](sdks/README.md) for usage and test commands. All 4 runtim
 ## GitHub Action & Codex Security Interoperability
 
 ```yaml
-- uses: dev-stratum/agent-preflight@v0.6.0
+- uses: dev-stratum/agent-preflight@v0.6.1
   with:
     paths: "."
     format: "sarif"
@@ -132,7 +132,7 @@ agent-preflight doctor
 ```yaml
 repos:
   - repo: https://github.com/dev-stratum/agent-preflight
-    rev: v0.6.0
+    rev: v0.6.1
     hooks:
       - id: agent-preflight
 ```

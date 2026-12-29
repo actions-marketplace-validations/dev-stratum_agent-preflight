@@ -2,6 +2,16 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.6.1] - 2026-12-28
+
+### Fixed
+- Fixed `.continue/config.yaml` dict-form `mcpServers` reporting findings against `"mcp.json"` at line `1` instead of the real file path and YAML line number.
+- Added `APF303` STDIO shell-wrapper (`sh -c`, `cmd /c`, etc.) detection inside Continue's array-form `mcpServers`.
+- Fixed `opencode.json` missing the shorthand string form `"permission": "allow"` (`APF307` ERROR).
+- Added **`AGENTS.override.md`** (Codex CLI), **`.continue/config.json`** (legacy Continue), and **`.roo/rules/*.md`** (Roo Code) across scanning, inventory, and lockfiles.
+- Updated `inventory.py` (and CycloneDX 1.6 AI-BOM) to include extensionless `.clinerules`/`.windsurfrules`/`.roorules`, Continue array-form `mcpServers`, and model IDs from `opencode.json`, `.aider.conf.yml`, and `.continue/config.yaml|json`.
+- Added regression tests in `tests/test_v061_audit_fixes.py`.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added

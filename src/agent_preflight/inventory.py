@@ -121,35 +121,47 @@ def _is_pinned_arg(pkg_arg: str) -> bool:
     return ("==" in pkg_arg) or (pkg_arg.count("@") >= 1 and any(ch.isdigit() for ch in pkg_arg.rsplit("@", 1)[-1]))
 
 
+def _entry_from_mcp_dict(srv_name: str, srv_cfg: dict[str, object], rel_file: str) -> McpServerEntry:
+    raw_cmd = srv_cfg.get("command", "")
+    if isinstance(raw_cmd, list) and raw_cmd:
+        cmd = str(raw_cmd[0] or "").strip()
+        extra_args = [str(x) for x in raw_cmd[1:]]
+    else:
+        cmd = str(raw_cmd or "").strip()
+        extra_args = []
+    raw_args = srv_cfg.get("args", [])
+    args_list = extra_args + ([str(x) for x in raw_args] if isinstance(raw_args, list) else [])
+    url_val = str(srv_cfg.get("url", "") or srv_cfg.get("endpoint", "") or "").strip()
+    transport = str(srv_cfg.get("transport", "") or srv_cfg.get("type", "") or ("http" if url_val else "stdio")).lower()
+    pinned: bool | None = None
+    launcher = url_val or cmd or transport
+    cmd_leaf = Path(cmd).name.lower() if cmd else ""
+    if cmd_leaf in ("npx", "uvx", "pipx", "bunx"):
+        pkg = next((a for a in args_list if not a.startswith("-")), "")
+        if pkg:
+            launcher = f"{cmd_leaf} {pkg}"
+            pinned = _is_pinned_arg(pkg)
+    return McpServerEntry(
+        name=srv_name,
+        source_file=rel_file,
+        transport=transport,
+        launcher=launcher,
+        pinned=pinned,
+    )
+
+
 def _extract_mcp_entries(cfg_map: dict[str, object], rel_file: str) -> list[McpServerEntry]:
     entries: list[McpServerEntry] = []
     for top_key in ("mcpServers", "mcp_servers", "servers", "mcp"):
         container = cfg_map.get(top_key)
-        if not isinstance(container, dict):
-            continue
-        for srv_name, srv_cfg in container.items():
-            if not isinstance(srv_cfg, dict):
-                continue
-            cmd = str(srv_cfg.get("command", "") or "").strip()
-            raw_args = srv_cfg.get("args", [])
-            args_list = [str(x) for x in raw_args] if isinstance(raw_args, list) else []
-            url_val = str(srv_cfg.get("url", "") or srv_cfg.get("endpoint", "") or "").strip()
-            transport = str(srv_cfg.get("transport", "") or srv_cfg.get("type", "") or ("http" if url_val else "stdio")).lower()
-            pinned: bool | None = None
-            launcher = url_val or cmd or transport
-            cmd_leaf = Path(cmd).name.lower() if cmd else ""
-            if cmd_leaf in ("npx", "uvx", "pipx", "bunx"):
-                pkg = next((a for a in args_list if not a.startswith("-")), "")
-                if pkg:
-                    launcher = f"{cmd_leaf} {pkg}"
-                    pinned = _is_pinned_arg(pkg)
-            entries.append(McpServerEntry(
-                name=str(srv_name),
-                source_file=rel_file,
-                transport=transport,
-                launcher=launcher,
-                pinned=pinned,
-            ))
+        if isinstance(container, dict):
+            for srv_name, srv_cfg in container.items():
+                if isinstance(srv_cfg, dict):
+                    entries.append(_entry_from_mcp_dict(str(srv_name), srv_cfg, rel_file))
+        elif isinstance(container, list):
+            for item in container:
+                if isinstance(item, dict):
+                    entries.append(_entry_from_mcp_dict(str(item.get("name", "unnamed")), item, rel_file))
     return entries
 
 
@@ -170,7 +182,11 @@ def build_inventory(
 
     def record_model(raw_val: str, rel_file: str, line_no: int) -> None:
         cleaned = raw_val.strip()
-        if not cleaned or not is_known_model_id(cleaned):
+        if not cleaned:
+            return
+        if not is_known_model_id(cleaned) and "/" in cleaned and not cleaned.lower().startswith("ft:"):
+            cleaned = cleaned.split("/", 1)[1].strip()
+        if not is_known_model_id(cleaned):
             return
         model_locs.setdefault(cleaned, set()).add(f"{rel_file}:{line_no}")
 
@@ -184,7 +200,7 @@ def build_inventory(
         h_name = detect_harness_name(abs_item)
         if h_name is not None:
             harnesses.add(h_name)
-        if is_harness_target(abs_item) and abs_item.suffix.lower() in ('.md', '.mdc'):
+        if is_harness_target(abs_item) and (abs_item.suffix.lower() in ('.md', '.mdc') or abs_item.name.lower() in ('.clinerules', '.windsurfrules', '.roorules')):
             skills.append(rel_file)
         try:
             raw_src = abs_item.read_text(encoding="utf-8", errors="ignore")
@@ -231,9 +247,9 @@ def build_inventory(
                         prev2 = tokens[idx - 2].value if idx > 1 else ""
                         if prev in (":", "=") and ("model" in prev2.lower() or prev2 in ("model", "Model")):
                             record_model(tok.str_value, rel_file, tok.line)
-        elif is_manifest_target(abs_item):
+        elif is_manifest_target(abs_item) or is_harness_target(abs_item):
             low_name = abs_item.name.lower()
-            if low_name.endswith(".md"):
+            if low_name.endswith((".md", ".mdc")):
                 skills.append(rel_file)
             elif low_name.endswith(".json"):
                 try:
@@ -242,6 +258,12 @@ def build_inventory(
                     continue
                 if isinstance(parsed, dict):
                     mcp_entries.extend(_extract_mcp_entries(parsed, rel_file))
+                    if isinstance(parsed.get("model"), str):
+                        record_model(str(parsed["model"]), rel_file, 1)
+                    if isinstance(parsed.get("models"), list):
+                        for m_item in parsed["models"]:
+                            if isinstance(m_item, dict) and isinstance(m_item.get("model"), str):
+                                record_model(str(m_item["model"]), rel_file, 1)
             elif low_name.endswith(".toml"):
                 doc = parse_toml(raw_src)
                 mcp_entries.extend(_extract_mcp_entries(doc.data, rel_file))
@@ -249,6 +271,13 @@ def build_inventory(
                 doc_y = parse_yaml_lite(raw_src)
                 if isinstance(doc_y.data, dict):
                     mcp_entries.extend(_extract_mcp_entries(doc_y.data, rel_file))
+                    for m_key in ("model", "weak-model", "editor-model"):
+                        if isinstance(doc_y.data.get(m_key), str):
+                            record_model(str(doc_y.data[m_key]), rel_file, doc_y.lines.get(m_key, 1))
+                    if isinstance(doc_y.data.get("models"), list):
+                        for m_item in doc_y.data["models"]:
+                            if isinstance(m_item, dict) and isinstance(m_item.get("model"), str):
+                                record_model(str(m_item["model"]), rel_file, 1)
 
     model_rows: list[ModelUsage] = []
     earliest_break: dict[str, object] | None = None

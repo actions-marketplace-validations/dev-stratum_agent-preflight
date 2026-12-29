@@ -40,7 +40,7 @@ def _norm_parts(target: Path) -> tuple[str, str]:
 def detect_harness_name(abs_item: Path) -> str | None:
     """Identify which coding-agent harness owns a config or instruction file."""
     low_name, posix_low = _norm_parts(abs_item)
-    if low_name in ("codex.toml", "requirements.toml") or posix_low.endswith(("/.codex/config.toml", "/.codex/requirements.toml")) or posix_low in (".codex/config.toml", ".codex/requirements.toml"):
+    if low_name in ("codex.toml", "requirements.toml", "agents.override.md") or posix_low.endswith(("/.codex/config.toml", "/.codex/requirements.toml")) or posix_low in (".codex/config.toml", ".codex/requirements.toml"):
         return "codex"
     if low_name == "claude.md" or low_name == "claude_desktop_config.json" or posix_low in (".claude/settings.json", ".claude/settings.local.json") or posix_low.endswith(("/.claude/settings.json", "/.claude/settings.local.json")) or "/.claude/skills/" in posix_low or posix_low.startswith(".claude/skills/"):
         return "claude-code"
@@ -56,11 +56,11 @@ def detect_harness_name(abs_item: Path) -> str | None:
         return "windsurf"
     if low_name == "cline_mcp_settings.json" or low_name == ".clinerules" or "/.clinerules/" in posix_low or posix_low.startswith(".clinerules/"):
         return "cline"
-    if low_name in (".roomodes", ".roorules") or posix_low == ".roo/mcp.json" or posix_low.endswith("/.roo/mcp.json"):
+    if low_name in (".roomodes", ".roorules") or posix_low == ".roo/mcp.json" or posix_low.endswith("/.roo/mcp.json") or "/.roo/rules/" in posix_low or posix_low.startswith(".roo/rules/"):
         return "roo-code"
     if low_name in (".aider.conf.yml", "conventions.md"):
         return "aider"
-    if posix_low == ".continue/config.yaml" or posix_low.endswith("/.continue/config.yaml") or "/.continue/mcpservers/" in posix_low or posix_low.startswith(".continue/mcpservers/") or "/.continue/rules/" in posix_low or posix_low.startswith(".continue/rules/"):
+    if posix_low in (".continue/config.yaml", ".continue/config.json") or posix_low.endswith(("/.continue/config.yaml", "/.continue/config.json")) or "/.continue/mcpservers/" in posix_low or posix_low.startswith(".continue/mcpservers/") or "/.continue/rules/" in posix_low or posix_low.startswith(".continue/rules/"):
         return "continue"
     if posix_low == ".cursor/mcp.json" or posix_low.endswith("/.cursor/mcp.json") or "/.cursor/rules/" in posix_low or posix_low.startswith(".cursor/rules/"):
         return "cursor"
@@ -72,15 +72,15 @@ def detect_harness_name(abs_item: Path) -> str | None:
 def is_harness_target(abs_item: Path) -> bool:
     """Return True for files owned by the extended v0.6.0 harness scanner."""
     low_name, posix_low = _norm_parts(abs_item)
-    if low_name in ("opencode.json", "gemini.md", ".windsurfrules", ".clinerules", ".roomodes", ".roorules", ".aider.conf.yml", "conventions.md"):
+    if low_name in ("opencode.json", "gemini.md", "agents.override.md", ".windsurfrules", ".clinerules", ".roomodes", ".roorules", ".aider.conf.yml", "conventions.md"):
         return True
-    if posix_low in (".gemini/settings.json", ".roo/mcp.json", ".continue/config.yaml", ".github/copilot-instructions.md"):
+    if posix_low in (".gemini/settings.json", ".roo/mcp.json", ".continue/config.yaml", ".continue/config.json", ".github/copilot-instructions.md"):
         return True
-    if posix_low.endswith(("/.gemini/settings.json", "/.roo/mcp.json", "/.continue/config.yaml", "/.github/copilot-instructions.md")):
+    if posix_low.endswith(("/.gemini/settings.json", "/.roo/mcp.json", "/.continue/config.yaml", "/.continue/config.json", "/.github/copilot-instructions.md")):
         return True
     if (posix_low.startswith(".github/instructions/") or "/.github/instructions/" in posix_low) and low_name.endswith(".instructions.md"):
         return True
-    for folder_seg in (".gemini/skills/", ".windsurf/rules/", ".devin/rules/", ".clinerules/", ".continue/rules/"):
+    for folder_seg in (".gemini/skills/", ".windsurf/rules/", ".devin/rules/", ".clinerules/", ".continue/rules/", ".roo/rules/"):
         if (posix_low.startswith(folder_seg) or f"/{folder_seg}" in posix_low) and low_name.endswith((".md", ".mdc")):
             return True
     if (posix_low.startswith(".continue/mcpservers/") or "/.continue/mcpservers/" in posix_low) and low_name.endswith((".yaml", ".yml", ".json")):
@@ -160,7 +160,21 @@ def _scan_opencode_json(
             out.append(hit)
 
     perms = parsed.get("permission")
-    if isinstance(perms, dict):
+    if isinstance(perms, str) and perms.strip().lower() == "allow":
+        out.append(Finding(
+            rule_id="APF307",
+            severity=Severity.ERROR,
+            category=Category.SECURITY,
+            message="opencode.json sets permission = 'allow', overriding default .env deny rules.",
+            file_path=file_label,
+            line=_line_of(raw_lines, '"permission"'),
+            snippet='"permission": "allow"',
+            remediation="Use explicit per-command allow rules or `opencode --auto` to preserve default deny rules.",
+            cwe_id="CWE-250",
+            confidence="high",
+            reachability="config",
+        ))
+    elif isinstance(perms, dict):
         if str(perms.get("*", "")).strip().lower() == "allow":
             out.append(Finding(
                 rule_id="APF307",
@@ -306,7 +320,15 @@ def _scan_continue_mcp_array(raw_list: list[object], raw_lines: list[str], file_
         cmd = str(entry.get("command", "") or "").strip()
         args_raw = entry.get("args", [])
         args_list = [str(x) for x in args_raw] if isinstance(args_raw, list) else []
-        if Path(cmd).name.lower() in ("npx", "uvx", "pipx", "bunx"):
+        cmd_leaf = Path(cmd).name.lower()
+        if cmd_leaf in ("sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh") and any(fl in args_list for fl in ("-c", "/c", "-Command", "-command")):
+            out.append(Finding(
+                rule_id="APF303", severity=Severity.ERROR, category=Category.SECURITY,
+                message=f"Continue MCP server '{srv_name}' invokes a shell wrapper ({cmd_leaf}).",
+                file_path=file_label, line=_line_of(raw_lines, cmd), snippet=f"{cmd} {' '.join(args_list)}"[:120],
+                remediation="Invoke the MCP binary directly with structured argv instead of spawning a shell.", cwe_id="CWE-250", confidence="high", reachability="config",
+            ))
+        if cmd_leaf in ("npx", "uvx", "pipx", "bunx"):
             pkg = next((a for a in args_list if not a.startswith("-")), "")
             if pkg:
                 is_latest = pkg.lower().endswith("@latest")
@@ -385,7 +407,16 @@ def _scan_continue_config(
     if isinstance(mcp_obj, list):
         out.extend(_scan_continue_mcp_array(mcp_obj, raw_lines, file_label))
     elif isinstance(mcp_obj, dict):
-        out.extend(scan_manifest_source(json.dumps({"mcpServers": mcp_obj}), "mcp.json"))
+        for item in scan_manifest_source(json.dumps({"mcpServers": mcp_obj}), "mcp.json"):
+            if item.rule_id == "APF302":
+                continue
+            token_hint = item.snippet.split("=", 1)[-1].strip() if "=" in item.snippet else item.snippet.split(" ", 1)[0].strip()
+            out.append(Finding(
+                rule_id=item.rule_id, severity=item.severity, category=item.category, message=item.message,
+                file_path=file_label, line=_line_of(raw_lines, token_hint, 1), column=item.column,
+                snippet=item.snippet, remediation=item.remediation, cwe_id=item.cwe_id,
+                confidence=item.confidence, reachability="config",
+            ))
     return out
 
 
@@ -434,7 +465,7 @@ def scan_harness_source(
         return scan_manifest_source(raw_src, file_label)
     if low_name == ".aider.conf.yml":
         return _scan_aider_conf(raw_src, file_label, extra_retirements, reference_date)
-    if posix_low == ".continue/config.yaml" or posix_low.endswith("/.continue/config.yaml") or ".continue/mcpservers/" in posix_low:
+    if posix_low in (".continue/config.yaml", ".continue/config.json") or posix_low.endswith(("/.continue/config.yaml", "/.continue/config.json")) or ".continue/mcpservers/" in posix_low:
         return _scan_continue_config(raw_src, file_label, extra_retirements, reference_date)
     if low_name == ".roomodes":
         return _scan_roomodes(raw_src, file_label)
