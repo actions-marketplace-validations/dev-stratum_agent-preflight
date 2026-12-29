@@ -18,6 +18,7 @@ from agent_preflight.attack_chains import (
 )
 from agent_preflight.codemod import CodemodPatch, run_codemods, transform_source
 from agent_preflight.cyclonedx import build_cyclonedx_aibom, validate_cyclonedx_aibom
+from agent_preflight.dep_scanner import PYTHON_MCP_ADVISORIES, check_python_mcp_advisories, is_python_dep_target, scan_python_mcp_dependencies
 from agent_preflight.extra_lang_scanner import is_extra_lang_target, scan_extra_language_source
 from agent_preflight.harness_scanner import SUPPORTED_HARNESSES, detect_harness_name, is_harness_target, scan_harness_source
 from agent_preflight.html_report import render_html_report
@@ -138,6 +139,7 @@ __all__ = [
     "McpServerEntry",
     "McpToolFirewall",
     "ModelUsage",
+    "PYTHON_MCP_ADVISORIES",
     "ProjectSymbolGraph",
     "RULES",
     "RULE_TO_ASI_MAP",
@@ -166,6 +168,7 @@ __all__ = [
     "build_lockfile",
     "build_sarif_report",
     "check_mcp_package_advisories",
+    "check_python_mcp_advisories",
     "check_vulnerable_mcp_ts_sdk",
     "check_deleted_deny_rules",
     "compute_asi_posture",
@@ -188,6 +191,7 @@ __all__ = [
     "is_extra_lang_target",
     "is_harness_target",
     "is_manifest_target",
+    "is_python_dep_target",
     "is_lockable_agent_file",
     "map_rule_to_asi",
     "parse_toml",
@@ -200,6 +204,7 @@ __all__ = [
     "scan_harness_source",
     "scan_manifest_source",
     "scan_mcp_dependency_manifest",
+    "scan_python_mcp_dependencies",
     "transform_source",
     "validate_codex_csv",
     "validate_codex_findings_json",

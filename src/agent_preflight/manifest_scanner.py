@@ -526,6 +526,13 @@ MCP_PACKAGE_ADVISORIES: dict[str, tuple[str, str, tuple[tuple[tuple[int, int, in
         "Upgrade godot-mcp past 0.1.1 or restrict instantiate_class() allowlists.",
         "CWE-470",
     ),
+    "@coding-solo/godot-mcp": (
+        "CVE-2026-161559",
+        "CVSS 7.3 unsafe reflection RCE in instantiate_class()",
+        (((0, 0, 0), (0, 1, 2)),),
+        "Upgrade @coding-solo/godot-mcp past 0.1.1 or restrict instantiate_class() allowlists.",
+        "CWE-470",
+    ),
     "awslabs.aws-api-mcp-server": (
         "CVE-2026-125271",
         "AWS 2026-176 denyList/elicitList policy bypass",

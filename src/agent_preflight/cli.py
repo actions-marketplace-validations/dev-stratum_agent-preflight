@@ -22,6 +22,7 @@ from agent_preflight.agent_lock import (
 from agent_preflight.attack_chains import correlate_attack_chains, format_attack_chains_markdown
 from agent_preflight.codemod import run_codemods
 from agent_preflight.cyclonedx import build_cyclonedx_aibom, validate_cyclonedx_aibom
+from agent_preflight.dep_scanner import is_python_dep_target, scan_python_mcp_dependencies
 from agent_preflight.extra_lang_scanner import is_extra_lang_target, scan_extra_language_source
 from agent_preflight.html_report import render_html_report
 from agent_preflight.import_graph import ProjectSymbolGraph
@@ -116,7 +117,7 @@ def _is_scannable_file(target_file: Path) -> bool:
         return True
     if is_extra_lang_target(target_file):
         return True
-    if target_file.name.lower() == "package.json" or is_harness_target(target_file):
+    if target_file.name.lower() == "package.json" or is_python_dep_target(target_file) or is_harness_target(target_file):
         return True
     return is_manifest_target(target_file)
 
@@ -297,6 +298,8 @@ def _execute_scan(
             file_findings = scan_extra_language_source(raw_src, file_label, extra_retirements=custom_retirements)
         elif tgt.name.lower() == "package.json":
             file_findings = scan_mcp_dependency_manifest(raw_src, file_label)
+        elif is_python_dep_target(tgt):
+            file_findings = scan_python_mcp_dependencies(raw_src, file_label)
         elif is_harness_target(tgt):
             file_findings = scan_harness_source(raw_src, file_label, extra_retirements=custom_retirements)
         elif is_manifest_target(tgt):

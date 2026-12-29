@@ -2,6 +2,13 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.6.4] - 2026-12-29
+
+### Added
+- **Python MCP dependency advisory scanner (`dep_scanner.py`)**: Scans `requirements*.txt` and `pyproject.toml` (`dependencies`, `optional-dependencies`, `dependency-groups`) offline using PEP 508 parsing and stdlib `parse_toml()`, handling extras (`mcp[cli]==1.28.0`), markers, `==`, `~=`, and `>=` floors without widening lockfile scope.
+- Added `@coding-solo/godot-mcp` (actual npm package name) alongside `godot-mcp` for `CVE-2026-161559`.
+- Added regression tests in `tests/test_v064_python_deps.py`.
+
 ## [0.6.3] - 2026-12-29
 
 ### Added
