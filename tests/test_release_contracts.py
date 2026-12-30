@@ -67,3 +67,46 @@ def test_ci_and_release_check_the_reviewed_lock() -> None:
     staged = next(hook for hook in hooks if hook["id"] == "agent-preflight-staged")
     assert staged["entry"] == "agent-preflight --staged"
     assert staged["pass_filenames"] is False and staged["require_serial"] is True
+
+
+def test_published_assets_are_rebuilt_from_the_same_inputs_with_read_only_access() -> None:
+    release = _read(".github/workflows/release.yml")
+    verify = _read(".github/workflows/verify-release.yml")
+    publisher = parse_yaml_lite(release).data
+    verifier = parse_yaml_lite(verify).data
+    assert publisher["permissions"] == verifier["permissions"] == {"contents": "read"}
+    assert publisher["jobs"]["publish-release"]["permissions"] == {"contents": "write"}
+    assert publisher["jobs"]["verify-published"] == {
+        "needs": "publish-release",
+        "uses": "./.github/workflows/verify-release.yml",
+    }
+    assert "workflow_call" in verifier["on"] and "workflow_dispatch" in verifier["on"]
+    assert "permissions" not in verifier["jobs"]["verify-assets"]
+    assert "gh release create" not in verify and "gh release upload" not in verify
+
+    def report_commands(workflow: str) -> list[str]:
+        return [line.strip() for line in workflow.splitlines() if '--reference-date "${REFERENCE_DATE}"' in line]
+
+    commands = report_commands(release)
+    assert len(commands) == 2 and commands == report_commands(verify)
+    for workflow in (release, verify):
+        assert 'REFERENCE_DATE="$(git log -1 --format=%cs HEAD)"' in workflow
+    names = {"aibom.cdx.json", "owasp-asi-scorecard.md", "SHA256SUMS.txt"}
+    assert set(re.findall(r"--pattern ([\w.-]+)", verify)) == names
+    assert verify.index('cmp "$file"') < verify.index("sha256sum --strict --check SHA256SUMS.txt")
+
+
+def test_ci_and_published_release_smoke_the_requested_revision() -> None:
+    ci = parse_yaml_lite(_read(".github/workflows/tests.yml")).data["jobs"]["action-smoke-macos"]
+    audit = parse_yaml_lite(_read(".github/workflows/verify-release.yml")).data["jobs"]["smoke-published-action"]
+    assert ci["uses"] == audit["uses"] == "./.github/workflows/smoke-macos.yml"
+    assert ci["with"]["revision"] == "${{ github.sha }}"
+    assert audit["needs"] == "verify-assets"
+    assert audit["with"]["revision"] == "${{ needs.verify-assets.outputs.revision }}"
+    smoke = parse_yaml_lite(_read(".github/workflows/smoke-macos.yml")).data
+    assert smoke["permissions"] == {"contents": "read"}
+    job = smoke["jobs"]["smoke"]
+    assert job["runs-on"] == "macos-latest"
+    assert job["steps"][0]["with"]["ref"] == "${{ inputs.revision }}"
+    assert job["steps"][1]["uses"] == "./"
+    assert job["steps"][1]["with"]["strict-paths"] == "true"

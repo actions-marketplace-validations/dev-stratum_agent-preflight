@@ -3,8 +3,10 @@
   "algorithm": "sha256-lf",
   "entries": {
     ".codex/skills/agent-preflight/SKILL.md": "sha256:6802ce1caa0a257e7331bd8af742ed3c2c01654974e2e4e3e479413a93e17df0",
-    ".github/workflows/release.yml": "sha256:355596745db0ce3f9213bc194bed1ed0bb6d22de2414e43a6de251c914572cb2",
-    ".github/workflows/tests.yml": "sha256:4153e41bc7da6e80456ae747da99eec95e4845a43ffc8c8a5a7d9e30195a201d",
+    ".github/workflows/release.yml": "sha256:ede131ef122b3103e4a0ad3a0fbccf45d0477a683d0993b1c9c295607edae324",
+    ".github/workflows/smoke-macos.yml": "sha256:d615d8299ce41a84bae66479c0b9eaeccf373b0f8acbc03e2dbfccbcde8eb816",
+    ".github/workflows/tests.yml": "sha256:aea61e934c47b6d0fef460f65e73c10512303261f3adfc6e687123867eee0548",
+    ".github/workflows/verify-release.yml": "sha256:42a6447edcb0a520bf66266f6d7c81110ae115b2e91c7aee21627f6ee87e2a2a",
     "AGENTS.md": "sha256:faec306f7331a500db4a0f8be80266bfe12215cfb30cff78ffe56e12d8cc0a07"
   }
 }

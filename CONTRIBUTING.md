@@ -27,6 +27,12 @@ The [benchmark](benchmarks/evaluate.py) reads source fixtures as data. Never run
 - When a reviewed workflow, skill or agent configuration changes, inspect the drift with `verify-lock`. Regenerate the lock with `python -m agent_preflight lock .` and review the resulting diff alongside the source changes.
 - Keep the native SDKs dependency-free. Run the [native checks](sdks/README.md) for SDK changes. The `sdk-tests` job also runs on pull requests targeting `main`.
 
+## Verifying a release
+
+After publication, the [release verifier](.github/workflows/verify-release.yml) checks the tag, release status and exact set of three assets. It rebuilds the AI-BOM and scorecard using the tagged commit date, compares all three files byte for byte, and checks both GitHub's digests and `SHA256SUMS.txt`. Rerunning publication leaves an existing release untouched and repeats verification.
+
+Run **Verify published release** from Actions on `main` to check the latest stable release and smoke-test its exact commit on macOS. Changes to the release workflows or the shared macOS test on `main` trigger the same read-only check. If a hosted runner never starts, retry the affected job in the original CI run to update that run's status.
+
 ## Reporting a problem
 
 For false positives or stale dates, include the rule ID, a minimal sanitized input, language version, policy date and the relevant primary reference. Follow [SECURITY.md](SECURITY.md) for reports that require private handling.

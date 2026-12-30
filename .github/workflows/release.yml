@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -17,13 +17,16 @@ jobs:
     name: Verify and publish GitHub Release
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
 
     steps:
       - name: Check out tagged commit
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -44,14 +47,10 @@ jobs:
           python -m agent_preflight --strict-paths --fail-on note --format text --verify-codex-schema src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
           python -m agent_preflight doctor
 
-      - name: Create GitHub Release with CycloneDX AI-BOM and SHA256SUMS
+      - name: Prepare CycloneDX AI-BOM, scorecard and SHA256SUMS
         shell: bash
         run: |
           set -euo pipefail
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists; leaving it untouched."
-            exit 0
-          fi
           ASSET_DIR="${RUNNER_TEMP}/apf_release_assets"
           mkdir -p "${ASSET_DIR}"
           REFERENCE_DATE="$(git log -1 --format=%cs HEAD)"
@@ -81,6 +80,19 @@ jobs:
           out_file = Path(os.environ["RUNNER_TEMP"]) / "release_notes.md"
           out_file.write_text(notes + "\n", encoding="utf-8")
           PY
+
+      - name: Publish only if the release is absent
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Checking the existing release without modifying it."
+            exit 0
+          fi
+          ASSET_DIR="${RUNNER_TEMP}/apf_release_assets"
           gh release create "${TAG}" \
             --title "${TAG}" \
             --notes-file "${RUNNER_TEMP}/release_notes.md" \
@@ -88,3 +100,7 @@ jobs:
             "${ASSET_DIR}/aibom.cdx.json" \
             "${ASSET_DIR}/owasp-asi-scorecard.md" \
             "${ASSET_DIR}/SHA256SUMS.txt"
+
+  verify-published:
+    needs: publish-release
+    uses: ./.github/workflows/verify-release.yml
