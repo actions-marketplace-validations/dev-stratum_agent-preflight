@@ -122,6 +122,7 @@ jobs:
           paths: "src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows"
           format: "sarif"
           sarif-out: "smoke.sarif"
+          json-out: "smoke.json"
           fail-on: "note"
           strict-paths: "true"
           verify-codex-schema: "true"
@@ -138,6 +139,16 @@ jobs:
           test "$SUPPRESSED" = 0
           test "$SCANNED" -gt 0
           python -c 'import json; assert json.load(open("smoke.sarif", encoding="utf-8"))["version"] == "2.1.0"'
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report = json.loads(Path("smoke.json").read_bytes())
+          assert report["scan_scope"] == "full"
+          assert report["files_scanned"] == int(os.environ["SCANNED"])
+          assert report["total_count"] == report["truncated_count"] == 0
+          PY
 
       - name: Exercise the inventory deadline with a pinned policy date
         uses: ./

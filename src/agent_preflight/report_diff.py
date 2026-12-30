@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from itertools import chain
 
 from agent_preflight.models import SEVERITY_RANK, Severity
 from agent_preflight.reporting import markdown_cell
@@ -19,6 +20,14 @@ class ReportDiffResult:
     persistent_count: int = 0
     escalated_findings: list[dict[str, object]] = field(default_factory=list)
 
+    def has_regressions(self, fail_on: str = "note") -> bool:
+        """Gate only new or escalated findings at their current severity."""
+        normalized = fail_on.strip().lower()
+        if normalized == "none":
+            return False
+        threshold = SEVERITY_RANK[Severity(normalized)]
+        return any(_rank(item) >= threshold for item in chain(self.new_findings, self.escalated_findings))
+
     def to_dict(self) -> dict[str, object]:
         return {
             "new_count": len(self.new_findings),
@@ -31,15 +40,24 @@ class ReportDiffResult:
         }
 
 
+def _check_count(doc: dict[str, object], name: str, expected: int) -> None:
+    """Older reports omit some counts. Supplied counts must match every occurrence."""
+    count = doc.get(name, expected)
+    if type(count) is not int or count != expected:
+        raise ValueError(f"Invalid or incomplete report ({name}). Rerun without --max-findings.")
+
+
 def _group_findings(doc: dict[str, object]) -> dict[str, list[dict[str, object]]]:
     """Reject partial reports instead of treating omitted entries as fixes."""
     findings = doc.get("findings")
     if not isinstance(findings, list) or "documentType" in doc:
         raise ValueError("diff-reports expects native --format json scan reports.")
-    if doc.get("truncated_count") or doc.get("errors") or any(
-        type(doc[k]) is not int or doc[k] != len(findings) for k in ("total_count", "emitted_count") if k in doc
-    ):
-        raise ValueError("Cannot compare incomplete reports. Rerun without --max-findings.")
+    if doc.get("errors"):
+        raise ValueError("Cannot compare reports containing scan errors.")
+    _check_count(doc, "truncated_count", 0)
+    _check_count(doc, "total_count", len(findings))
+    _check_count(doc, "emitted_count", len(findings))
+    counts: Counter[str] = Counter()
     groups: dict[str, list[dict[str, object]]] = defaultdict(list)
     for index, item in enumerate(findings):
         if not isinstance(item, dict) or not all(
@@ -54,6 +72,9 @@ def _group_findings(doc: dict[str, object]) -> dict[str, list[dict[str, object]]
             fp = f"{item['rule_id']}|{item['file_path']}|{item.get('snippet', '')}"
         key = diagnostic_key(item["rule_id"], fp, str(item.get("message", "")))
         groups[key].append(item)
+        counts[item["severity"]] += 1
+    for severity in Severity:
+        _check_count(doc, f"{severity.value}_count", counts[severity.value])
     return groups
 
 
@@ -63,6 +84,9 @@ def _rank(item: dict[str, object]) -> int:
 
 def diff_scan_reports(old_doc: dict[str, object], new_doc: dict[str, object]) -> ReportDiffResult:
     """Match repeated findings one-for-one, including changes of severity."""
+    scope = old_doc.get("scan_scope", "full")
+    if scope not in ("full", "diff", "staged") or scope != new_doc.get("scan_scope", "full"):
+        raise ValueError("Reports must have the same scan_scope (full, diff or staged).")
     old = _group_findings(old_doc)
     new = _group_findings(new_doc)
     delta = ReportDiffResult()

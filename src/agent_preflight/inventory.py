@@ -180,6 +180,47 @@ def _extract_mcp_entries(cfg_map: dict[str, object], rel_file: str) -> list[McpS
     return entries
 
 
+def _python_string(value: ast.expr | None, bindings: dict[ast.Name, str]) -> str | None:
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return value.value
+    return bindings.get(value) if isinstance(value, ast.Name) else None
+
+
+def _python_bindings(tree: ast.Module) -> dict[ast.Name, str]:
+    """Resolve literal names at their use sites within straight-line statements."""
+    resolved: dict[ast.Name, str] = {}
+    for owner in ast.walk(tree):
+        for field_name, block in ast.iter_fields(owner):
+            if field_name not in ("body", "orelse", "finalbody") or not isinstance(block, list):
+                continue
+            # A new function, branch or handler gets its own bindings. Never
+            # carry a guess across control flow or into a shadowing scope.
+            names: dict[str, str] = {}
+            for stmt in block:
+                if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Expr, ast.Return)):
+                    names.clear()
+                    continue
+                nodes = list(ast.walk(stmt))
+                if any(isinstance(n, (ast.Lambda, ast.comprehension, ast.NamedExpr)) for n in nodes):
+                    names.clear()
+                    continue
+                for node in nodes:
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in names:
+                        resolved[node] = names[node.id]
+                if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    continue
+                value = _python_string(stmt.value, resolved)
+                for node in nodes:
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                        names.pop(node.id, None)
+                if value is not None:
+                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                    for target in targets:
+                        if isinstance(target, ast.Name) and not is_rule_table_name(target.id):
+                            names[target.id] = value
+    return resolved
+
+
 def build_inventory(
     target_files: Iterable[Path],
     root_dir: Path | None = None,
@@ -196,21 +237,27 @@ def build_inventory(
     )
     root = root_dir.resolve() if root_dir else Path.cwd()
     reference_date = reference_date or datetime.now(timezone.utc).date()
-    overrides = {name.lower() for name in (extra_retirements or {})}
     model_locs: dict[str, set[str]] = {}
     endpoint_locs: dict[str, set[str]] = {}
     mcp_entries: list[McpServerEntry] = []
     skills: list[str] = []
     harnesses: set[str] = set()
 
+    def tracked(value: str) -> bool:
+        return is_known_model_id(value) or (
+            bool(extra_retirements) and match_retired_model(value, extra_retirements, reference_date) is not None
+        )
+
     def record_model(raw_val: str, rel_file: str, line_no: int) -> None:
         cleaned = raw_val.strip()
         if not cleaned:
             return
-        if cleaned.lower() not in overrides and not is_known_model_id(cleaned) and "/" in cleaned and not cleaned.lower().startswith("ft:"):
+        if not tracked(cleaned):
+            if "/" not in cleaned or cleaned.lower().startswith("ft:"):
+                return
             cleaned = cleaned.split("/", 1)[1].strip()
-        if cleaned.lower() not in overrides and not is_known_model_id(cleaned):
-            return
+            if not tracked(cleaned):
+                return
         model_locs.setdefault(cleaned, set()).add(f"{rel_file}:{line_no}")
 
     for abs_item in files_list:
@@ -236,17 +283,20 @@ def build_inventory(
                 elif isinstance(top, ast.AnnAssign) and isinstance(top.target, ast.Name) and is_rule_table_name(top.target.id) and top.value is not None:
                     for sub in ast.walk(top.value):
                         skip_ids.add(id(sub))
+            bindings_py = _python_bindings(tree)
             for node in ast.walk(tree):
                 if id(node) in skip_ids:
                     continue
                 if isinstance(node, ast.Call):
                     for kw in node.keywords:
-                        if kw.arg == "model" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                            record_model(kw.value.value, rel_file, getattr(kw.value, "lineno", node.lineno))
+                        if kw.arg == "model" and (value := _python_string(kw.value, bindings_py)) is not None:
+                            record_model(value, rel_file, kw.value.lineno)
                 elif isinstance(node, ast.Dict):
                     for k_n, v_n in zip(node.keys, node.values):
-                        if isinstance(k_n, ast.Constant) and k_n.value == "model" and isinstance(v_n, ast.Constant) and isinstance(v_n.value, str):
-                            record_model(v_n.value, rel_file, getattr(v_n, "lineno", 1))
+                        if isinstance(k_n, ast.Constant) and k_n.value == "model":
+                            value = _python_string(v_n, bindings_py)
+                            if value is not None:
+                                record_model(value, rel_file, v_n.lineno)
                 elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                     if any(isinstance(t, ast.Name) and "model" in t.id.lower() for t in node.targets):
                         record_model(node.value.value, rel_file, node.lineno)

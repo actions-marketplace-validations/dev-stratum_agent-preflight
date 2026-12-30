@@ -1,6 +1,6 @@
 - id: agent-preflight
   name: agent-preflight
-  description: Check AI/LLM APIs, MCP 2026-07-28 configs, agent skills, taint flows, and CI workflows.
+  description: Check staged filenames for model migrations, MCP settings and coding agent configuration.
   entry: agent-preflight
   language: python
   types_or:

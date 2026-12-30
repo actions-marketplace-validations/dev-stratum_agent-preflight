@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 
 from agent_preflight.cli import main
-from agent_preflight.cyclonedx import validate_cyclonedx_aibom
+from agent_preflight.cyclonedx import build_cyclonedx_aibom, validate_cyclonedx_aibom
+from agent_preflight.inventory import InventoryReport
 from agent_preflight.models import Category, Finding, ScanReport, Severity, TaintHop
 from agent_preflight.sarif import (
     build_codex_csv,
@@ -182,3 +183,74 @@ def test_no_partial_bundle_on_validation_or_name_conflict(
     assert main(["--no-config", "--bundle-out", "results", "."]) == 2
     assert list(report.parent.iterdir()) == [report]
     assert report.read_bytes() == b"previous"
+
+
+def test_native_json_sidecar_remains_complete_and_comparable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "app.py"
+    call = 'client.responses.create(model="dall-e-3", input=[])\n'
+    source.write_text(call * 2, encoding="utf-8")
+    common = ["--no-config", "--reference-date", "2026-12-30"]
+    assert main([*common, "--format", "json", "app.py"]) == 1
+    complete = capsys.readouterr().out
+    assert main([
+        *common, "--format", "json", "--max-findings", "1", "--json-out", "out/before.json",
+        "--bundle-out", "bundle", "app.py",
+    ]) == 1
+    limited = json.loads(capsys.readouterr().out)
+    assert limited["emitted_count"] == 1 and limited["truncated_count"] == 1
+    assert Path("out/before.json").read_bytes() == complete.encode()
+    assert json.loads(complete)["scan_scope"] == "full"
+    assert len(list(Path("bundle").iterdir())) == 7
+    assert tmp_path.as_posix() not in complete
+
+    source.write_text(call + "def unfinished():\n    pass\n", encoding="utf-8")
+    assert main([*common, "--format", "summary", "--json-out", "out/after.json", "app.py"]) == 1
+    assert "APF103" in capsys.readouterr().out
+    diff = ["diff-reports", "out/before.json", "out/after.json", "--format", "json"]
+    assert main(diff) == 1
+    changes = json.loads(capsys.readouterr().out)
+    assert changes["persistent_count"] == changes["new_count"] == changes["resolved_count"] == 1
+    assert changes["new_findings"][0]["rule_id"] == "APF103"
+    assert main([*diff, "--fail-on", "error"]) == 0
+    assert json.loads(capsys.readouterr().out) == changes
+    assert main([*diff, "--fail-on", "none"]) == 0
+
+
+@pytest.mark.parametrize("other", [
+    "--sarif-out", "--html-out", "--write-baseline", "--github-output",
+])
+def test_sidecar_conflicts_leave_existing_files_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("app.py").write_text("n = 1\n", encoding="utf-8")
+    Path("result").write_bytes(b"previous")
+    assert main(["--no-config", "--json-out", "result", other, "./result", "app.py"]) == 2
+    assert Path("result").read_bytes() == b"previous"
+    assert main(["--no-config", "--json-out", "app.py", "app.py"]) == 2
+    assert Path("app.py").read_text(encoding="utf-8") == "n = 1\n"
+
+
+def test_reject_overwriting_the_loaded_baseline_or_a_parent_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("app.py").write_text("n = 1\n", encoding="utf-8")
+    Path("reviewed.json").write_bytes(b'{"fingerprints":[]}')
+    assert main(["--no-config", "--json-out", "reviewed.json", "--baseline", "reviewed.json", "."]) == 2
+    assert Path("reviewed.json").read_bytes() == b'{"fingerprints":[]}'
+    assert main(["--no-config", "--json-out", "reports", "--bundle-out", "reports", "."]) == 2
+    assert not Path("reports").exists()
+
+
+def test_inventory_policy_date_travels_with_the_ai_bom() -> None:
+    first = build_cyclonedx_aibom(InventoryReport(1, reference_date="2026-12-30"))
+    second = build_cyclonedx_aibom(InventoryReport(1, reference_date="2026-12-31"))
+    assert first["metadata"]["properties"] == [
+        {"name": "agent-preflight:reference_date", "value": "2026-12-30"},
+    ]
+    assert validate_cyclonedx_aibom(first) == []
+    assert first["serialNumber"] != second["serialNumber"]

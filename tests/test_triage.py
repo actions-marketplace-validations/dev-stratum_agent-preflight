@@ -85,6 +85,58 @@ def test_diff_matches_repeats_one_for_one() -> None:
     assert diff_scan_reports(b, a).resolved_findings == [dict(item, line=7)]
 
 
+def test_diff_threshold_uses_only_new_and_escalated_occurrences() -> None:
+    item = {"fingerprint": "same", "rule_id": "APF001", "file_path": "m.py", "severity": "note"}
+    error = dict(item, severity="error", line=2)
+    warning = dict(item, severity="warning", line=3)
+    before = {"findings": [item, error], "error_count": 1, "note_count": 1}
+    after = {
+        "findings": [item, warning, error], "total_count": 3, "emitted_count": 3,
+        "error_count": 1, "warning_count": 1, "note_count": 1, "truncated_count": 0,
+    }
+    delta = diff_scan_reports(before, after)
+    assert delta.persistent_count == 2
+    assert delta.new_findings == [item]
+    assert delta.escalated_findings == [dict(warning, previous_severity="note")]
+    assert delta.has_regressions() and delta.has_regressions("warning")
+    assert not delta.has_regressions("error") and not delta.has_regressions("none")
+    assert not diff_scan_reports(after, before).has_regressions()
+    assert diff_scan_reports({"findings": []}, after).has_regressions("error")
+    notes = diff_scan_reports({"findings": []}, {"findings": [item, item], "note_count": 2})
+    assert notes.has_regressions() and not notes.has_regressions("warning")
+    with pytest.raises(ValueError):
+        notes.has_regressions("invalid")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("error_count", 1), ("warning_count", False), ("note_count", 0), ("note_count", 1.0),
+    ("total_count", True), ("emitted_count", "1"), ("truncated_count", False),
+    ("truncated_count", None), ("truncated_count", 0.0), ("truncated_count", -1),
+])
+def test_diff_rejects_inconsistent_counts_on_either_side(field: str, value: object) -> None:
+    valid = {"findings": [{"rule_id": "APF001", "file_path": "m.py", "severity": "note"}]}
+    invalid = {**valid, field: value}
+    for before, after in ((valid, invalid), (invalid, valid)):
+        with pytest.raises(ValueError, match=field):
+            diff_scan_reports(before, after)
+
+
+def test_diff_requires_matching_scope_and_defaults_legacy_reports_to_full() -> None:
+    legacy = {"findings": []}
+    full = dict(legacy, scan_scope="full")
+    assert not diff_scan_reports(legacy, full).has_regressions()
+    for scope in ("full", "diff", "staged"):
+        report = dict(legacy, scan_scope=scope)
+        assert not diff_scan_reports(report, report).has_regressions()
+    for left, right in ((legacy, "diff"), (full, "staged"), (dict(legacy, scan_scope="diff"), "staged")):
+        with pytest.raises(ValueError, match="scan_scope"):
+            diff_scan_reports(left, dict(legacy, scan_scope=right))
+    for invalid in ("selected", None, []):
+        report = dict(legacy, scan_scope=invalid)
+        with pytest.raises(ValueError, match="scan_scope"):
+            diff_scan_reports(report, report)
+
+
 @pytest.mark.parametrize("bad", ["{}", "[]", '{"fingerprints":[{}]}', '{"fingerprints":[""]}', "null", ""])
 def test_baseline_input_must_be_valid(project: Path, capsys: pytest.CaptureFixture[str], bad: str) -> None:
     (project / "bad.json").write_text(bad, encoding="utf-8")

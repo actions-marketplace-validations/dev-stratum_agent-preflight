@@ -116,6 +116,7 @@ def build_cyclonedx_aibom(inv: InventoryReport, repo_root: Path | None = None) -
         "specVersion": "1.6",
         "version": 1,
         "metadata": {
+            "properties": [_prop("agent-preflight:reference_date", inv.reference_date)] if inv.reference_date else [],
             "component": {
                 "type": "application",
                 "name": "repository",
