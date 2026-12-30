@@ -110,3 +110,26 @@ def test_ci_and_published_release_smoke_the_requested_revision() -> None:
     assert job["steps"][0]["with"]["ref"] == "${{ inputs.revision }}"
     assert job["steps"][1]["uses"] == "./"
     assert job["steps"][1]["with"]["strict-paths"] == "true"
+
+
+def test_release_notes_and_public_references_match_the_tag() -> None:
+    changelog = _read("CHANGELOG.md")
+    tag = "v" + __version__
+    sections = re.split(r"^## \[", changelog, flags=re.MULTILINE)
+    current = [section for section in sections if section.startswith(__version__ + "]")]
+    assert len(current) == 1
+    header, _, body = current[0].partition("\n")
+    assert re.fullmatch(re.escape(__version__) + r"\] - \d{4}-\d{2}-\d{2}", header)
+    heading, _, notes = body.strip().partition("\n")
+    assert heading.startswith("### ") and heading[4:].strip() and notes.strip()
+    assert "@" + tag in notes and "SHA256SUMS.txt" in notes
+    assert "releases/tag/" + tag in _read("README.md")
+    workflow = _read(".github/workflows/release.yml")
+    assert "release_title.txt" in workflow and "release_notes.md" in workflow
+
+
+def test_action_and_cli_save_complete_reports_in_ci() -> None:
+    action = _read("action.yml")
+    assert 'ARGS+=("--json-out" "${APF_JSON_OUT}")' in action
+    assert 'json-out: "smoke.json"' in _read(".github/workflows/tests.yml")
+    assert parse_yaml_lite(action).data["inputs"]["json-out"]["default"] == ""

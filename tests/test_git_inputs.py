@@ -134,3 +134,23 @@ def test_staged_import_and_inventory_use_logical_path_names(
     report = json.loads(capsys.readouterr().out)
     assert {issue["file_path"] for issue in report["findings"]} == {"package/app.py", "package/values.py"}
     assert "package/values.py" in (repo / "reports" / "ai-bom.md").read_text(encoding="utf-8")
+
+
+def test_native_sidecars_record_scope_and_reject_mixed_comparisons(
+    repo: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = repo / "app.py"
+    source.write_text('client.responses.create(model="dall-e-3", input=[])\n', encoding="utf-8")
+    _git("add", "app.py")
+    _git("commit", "-m", "Base")
+    for scope, args in (("full", []), ("diff", ["--diff", "HEAD"]), ("staged", ["--staged"])):
+        output = scope + ".json"
+        assert main([*args, "--fail-on", "none", "--json-out", output, "app.py"]) == 0
+        report = json.loads(Path(output).read_bytes())
+        assert report["scan_scope"] == scope
+        assert report["error_count"] == (1 if scope == "full" else 0)
+    capsys.readouterr()
+    for other in ("diff.json", "staged.json"):
+        assert main(["diff-reports", "full.json", other, "--fail-on", "none"]) == 2
+        result = capsys.readouterr()
+        assert "scan_scope" in result.err and not result.out

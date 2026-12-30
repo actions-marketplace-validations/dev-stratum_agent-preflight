@@ -6,16 +6,18 @@
 ![SARIF 2.1.0](https://img.shields.io/badge/SARIF-2.1.0-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-Check model migrations, MCP configuration and agent code before a change ships. Runs offline on Python 3.10+.
+Review OpenAI and Anthropic model migrations, MCP settings and coding agent changes offline.
 
-Start with `--format summary` to see which rules affect the most files. Use `--staged` to review a commit, or `inventory --fail-within 30` to give a team advance notice of model retirements. The CLI uses the standard library, makes no model calls and sends no telemetry.
+Find which files use a retiring model, check a staged change or compare two scans in CI. The Python 3.10+ CLI uses only the standard library. It reads source and configuration without starting agents, calling a model or sending telemetry.
+
+[Quickstart](#quickstart) · [Compare two scans](#compare-two-scans) · [Plan migrations](#plan-and-preview-migrations) · [GitHub Action](#pull-request-example) · [Release notes](https://github.com/dev-stratum/agent-preflight/releases/tag/v0.7.1)
 
 ## At a Glance
 
 | Task | Command |
 | --- | --- |
 | Check the installation and bundled export formats | `agent-preflight doctor` |
-| Group findings by rule, severity and affected files | `agent-preflight --format summary .` |
+| Print a summary and save the full scan | `agent-preflight --format summary --json-out scan.json .` |
 | Check the staged Git snapshot | `agent-preflight --staged .` |
 | Review production model and endpoint deadlines | `agent-preflight inventory --production-only --fail-within 30 .` |
 | Review OWASP ASI01–ASI10 and related findings | `agent-preflight posture --format markdown .` |
@@ -24,7 +26,7 @@ Start with `--format summary` to see which rules affect the most files. Use `--s
 
 ## Quickstart
 
-Use a checkout of [v0.7.0](https://github.com/dev-stratum/agent-preflight/releases/tag/v0.7.0). From its root you can run the CLI without installing anything.
+Use a checkout of [v0.7.1](https://github.com/dev-stratum/agent-preflight/releases/tag/v0.7.1). From its root you can run the CLI without installing anything.
 
 ```bash
 PYTHONPATH=src python -m agent_preflight doctor
@@ -51,17 +53,29 @@ agent-preflight --format summary --only-rules APF001,APF004 .
 - `--max-findings N` limits detail rows on stdout. Errors come first, with one example per rule at each severity before repeats. The gate, score, rule totals, Action outputs and sidecar files use the full result. The PR table shows at most 25 rows. JSON reports include `total_count`, `emitted_count`, `truncated_count` and `by_rule`.
 - Exit `0` means the chosen check passed. Exit `1` means a policy threshold, report regression or drift check failed. Exit `2` indicates a command, input or export error. For scans, `--fail-on` accepts `error` (default), `warning`, `note` and `none`. Input errors still fail with `none`.
 
+### Compare two scans
+
+Use the same inputs and policy date to compare a migration before and after editing your code. Both scans save all findings even if you limit the console output.
+
+```bash
+agent-preflight --reference-date 2026-12-30 --format summary --json-out before.json --fail-on none src
+# Make the migration and run your application tests.
+agent-preflight --reference-date 2026-12-30 --format summary --json-out after.json --fail-on none src
+agent-preflight diff-reports before.json after.json --fail-on warning
+```
+
+The comparison lists new, escalated and resolved findings and counts those that persist. Here a new warning or error fails the check, as does an escalation to either severity. An unchanged error stays visible in the persistent count and does not fail this comparison. Omit `--fail-on` to include notes in the gate, or use `none` to report only.
+
+Use native scan JSON. `diff-reports` checks totals and rejects truncated reports and mixed scan modes (`full`, `diff`, `staged`). Older reports without a mode are treated as full scans. Matching modes alone cannot tell whether you selected the same paths, rules, baseline or Git base. For a project-wide comparison use two full scans.
+
 ### Acknowledge existing findings
 
 ```bash
 agent-preflight --write-baseline reviewed.json --fail-on none .
 agent-preflight --baseline reviewed.json --format summary .
-agent-preflight diff-reports before.json after.json --format markdown
 ```
 
 Review the full scan before adopting a baseline. Schema 2.0 stores hashes, severity and occurrence counts. A second identical finding or a higher severity surfaces again. Older `fingerprints` lists remain readable, with one acknowledgement per entry and no original severity information. Regenerate from a reviewed scan to track escalations.
-
-`diff-reports` compares complete native `--format json` scans. It matches repeats one at a time, reports severity increases and rejects truncated reports. Keep the same paths, policy and reference date for a code-only comparison.
 
 ### Configure noise controls
 
@@ -95,9 +109,9 @@ agent-preflight --fix-dry-run src
 agent-preflight --fix-dry-run --allow-model-migrations src
 ```
 
-For a project using `team-model` with the policy above, January 3 is five days away on December 29. A five-day gate fails and a four-day gate passes. The window includes deadlines on its final day and all overdue items. Without `--fail-within`, inventory is informational. `--production-only` removes recognized non-production files from inventory. The default includes them.
+For a project using `team-model` with the policy above, January 3 is five days away on December 29. A five-day gate fails and a four-day gate passes. The window includes deadlines on its final day and all overdue items. Python inventory follows local string assignments into model arguments and dictionaries within a straight-line block. It stops at ambiguous assignments or changes of scope. Without `--fail-within`, inventory is informational. `--production-only` removes recognized non-production files from inventory. The default includes them.
 
-Scan, posture and inventory share `--reference-date YYYY-MM-DD`, defaulting to the UTC day. Inventory groups model and endpoint locations, lists MCP launchers and records agent instruction files. It reads supported Codex profiles, Claude settings, OpenCode, Aider and Continue configurations.
+Scan, posture and inventory share `--reference-date YYYY-MM-DD`, defaulting to the UTC day. CycloneDX records that date in `metadata.properties` as `agent-preflight:reference_date`. Inventory groups model and endpoint locations, lists MCP launchers and records agent instruction files. It reads supported Codex profiles, Claude settings, OpenCode, Aider and Continue configurations.
 
 Review the unified diff before using `--fix` on a clean working tree. Codemods operate on selected files and support specific Python, JavaScript/TypeScript and Go patterns. For example, a direct Responses request can migrate `max_tokens` to `max_output_tokens` without touching nearby Chat requests. Model replacements require `--allow-model-migrations`. Check behavior and rerun application tests after applying edits.
 
@@ -151,25 +165,26 @@ steps:
   - uses: actions/checkout@v4
     with:
       fetch-depth: 0
-  - uses: dev-stratum/agent-preflight@v0.7.0
+  - uses: dev-stratum/agent-preflight@v0.7.1
     id: preflight
     with:
       paths: "."
       diff-ref: "origin/main"
       format: "github"
       max-findings: "10"
+      json-out: "scan.json"
       sarif-out: "report.sarif"
       fail-on: "error"
 ```
 
-The scan outputs include `findings-count`, `error-count`, `warning-count`, `note-count`, `suppressed-count`, `files-scanned`, `owasp-asi-score` and `owasp-asi-grade`. Use `command: inventory` with `production-only` and `fail-within` for migration deadlines. See [action.yml](action.yml) for inputs and defaults.
+In this example `scan.json` and `report.sarif` contain every finding in the selected diff. The files stay on the runner unless your workflow saves them. The scan outputs include `findings-count`, `error-count`, `warning-count`, `note-count`, `suppressed-count`, `files-scanned`, `owasp-asi-score` and `owasp-asi-grade`. Use `command: inventory` with `production-only` and `fail-within` for migration deadlines. See [action.yml](action.yml) for inputs and defaults.
 
 ### Pre-commit Hook
 
 ```yaml
 repos:
   - repo: https://github.com/dev-stratum/agent-preflight
-    rev: v0.7.0
+    rev: v0.7.1
     hooks:
       - id: agent-preflight-staged
 ```

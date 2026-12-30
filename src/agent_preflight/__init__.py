@@ -1,4 +1,4 @@
-"""Unified zero-dependency AI/MCP security, OWASP ASI, attack-chain, CycloneDX, and runtime guardrail suite."""
+"""Offline checks and reports for model migrations, MCP settings and coding agents."""
 
 from __future__ import annotations
 

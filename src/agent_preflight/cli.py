@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Sequence
 
 from agent_preflight.agent_lock import DEFAULT_LOCKFILE_NAME, build_lockfile, verify_lockfile
-from agent_preflight.artifacts import build_artifacts, write_artifacts
+from agent_preflight.artifacts import build_artifacts, scan_json, write_artifacts
 from agent_preflight.attack_chains import correlate_attack_chains, format_attack_chains_markdown
 from agent_preflight.codemod import run_codemods
 from agent_preflight.cyclonedx import build_cyclonedx_aibom, validate_cyclonedx_aibom
@@ -46,7 +46,7 @@ from agent_preflight.sarif import (
 )
 from agent_preflight.scan import scan_files
 from agent_preflight.stream_gate import McpPolicyError, McpToolFirewall
-from agent_preflight.triage import apply_baseline, build_baseline, format_summary, limit_details, summarize_rules
+from agent_preflight.triage import apply_baseline, build_baseline, format_summary, limit_details
 
 _SUBCOMMANDS: frozenset[str] = frozenset({
     "scan", "posture", "inventory", "audit-mcp", "lock", "verify-lock", "diff-reports", "doctor",
@@ -215,6 +215,10 @@ def _run_diff_reports_cli(raw_args: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="agent-preflight diff-reports")
     parser.add_argument("old_report")
     parser.add_argument("new_report")
+    parser.add_argument(
+        "--fail-on", choices=("error", "warning", "note", "none"), default="note",
+        help="Fail on new or escalated findings at this severity or higher (default note).",
+    )
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     opts = parser.parse_args(raw_args)
     old_doc = json.loads(Path(opts.old_report).read_text(encoding="utf-8-sig"))
@@ -224,7 +228,7 @@ def _run_diff_reports_cli(raw_args: Sequence[str]) -> int:
         return 2
     delta = diff_scan_reports(old_doc, new_doc)
     sys.stdout.write(json.dumps(delta.to_dict(), indent=2) + "\n" if opts.format == "json" else format_report_diff_markdown(delta))
-    return 1 if delta.new_findings or delta.escalated_findings else 0
+    return 1 if delta.has_regressions(opts.fail_on) else 0
 
 
 def _run_doctor_cli(raw_args: Sequence[str]) -> int:
@@ -310,6 +314,7 @@ def _build_scan_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"agent-preflight {TOOL_VERSION}")
     parser.add_argument("--format", choices=("text", "summary", "json", "sarif", "github", "codex-csv", "codex-json", "markdown-pr", "html"), default="text")
     parser.add_argument("--fail-on", choices=("error", "warning", "note", "none"), default=None)
+    parser.add_argument("--json-out", default="", help="Write a complete native JSON report for diff-reports.")
     parser.add_argument("--sarif-out", default="", help="Write the complete SARIF report to this file.")
     parser.add_argument("--html-out", default="", help="Write the complete offline HTML report to this file.")
     parser.add_argument("--bundle-out", default="", help="Write all 7 offline audit artifacts into a directory.")
@@ -339,6 +344,8 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
         raise ValueError("--max-findings must be non-negative.")
     if opts.staged and opts.diff:
         raise ValueError("Choose one of --staged and --diff.")
+    if opts.json_out and (opts.fix or opts.fix_dry_run):
+        raise ValueError("--json-out requires a scan. Run it separately from --fix or --fix-dry-run.")
     if opts.fix and opts.fix_dry_run:
         raise ValueError("Choose one of --fix and --fix-dry-run.")
     if opts.baseline and opts.write_baseline:
@@ -386,14 +393,15 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
     if report.errors:
         raise ValueError(" ".join(report.errors))
 
+    baseline_json = ""
+    baseline_input: Path | None = None
     if opts.write_baseline:
-        Path(opts.write_baseline).write_text(
-            json.dumps(build_baseline(report), indent=2) + "\n", encoding="utf-8", newline="\n",
-        )
+        baseline_json = json.dumps(build_baseline(report), indent=2) + "\n"
     elif opts.baseline or project.baseline:
         bp = Path(opts.baseline) if opts.baseline else base_dir / project.baseline
         if not bp.is_file() and opts.baseline:
             bp = base_dir / opts.baseline
+        baseline_input = bp
         try:
             report = apply_baseline(report, json.loads(bp.read_text(encoding="utf-8-sig")))
         except (OSError, ValueError) as exc:
@@ -401,7 +409,7 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
             raise ValueError(f"Invalid baseline '{bp.name}': {reason}") from exc
 
     details = limit_details(report, opts.max_findings)
-    need_rich = bool(opts.html_out or opts.bundle_out or opts.github_output or opts.format in ("html", "json"))
+    need_rich = bool(opts.json_out or opts.html_out or opts.bundle_out or opts.github_output or opts.format in ("html", "json"))
     chains = correlate_attack_chains(report, repo_root=base_dir) if need_rich else []
     posture = compute_asi_posture(report, chain_count=len(chains)) if need_rich else None
 
@@ -415,38 +423,18 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
         html=bool(opts.html_out or (opts.format == "html" and details is report)),
     )
 
+    scope = "staged" if opts.staged else ("diff" if opts.diff else "full")
+    native_json = scan_json(report, report, chains, posture, day.isoformat(), scope) if opts.json_out else ""
     output_str = ""
     if opts.format == "text":
         output_str = _format_text(report, details)
     elif opts.format == "summary":
         output_str = format_summary(report)
     elif opts.format == "json":
-        enriched_findings: list[dict[str, object]] = []
-        for item in details.findings:
-            entry = item.to_dict()
-            entry["owasp_asi"] = list(map_rule_to_asi(item.rule_id))
-            enriched_findings.append(entry)
-        output_str = json.dumps({
-            "version": TOOL_VERSION,
-            "files_scanned": report.files_scanned,
-            "error_count": report.error_count,
-            "warning_count": report.warning_count,
-            "note_count": report.note_count,
-            "suppressed_count": report.suppressed_count,
-            "reference_date": day.isoformat(),
-            "total_count": report.total_count,
-            "emitted_count": details.total_count,
-            "truncated_count": details.truncated_count,
-            "baseline_suppressed_count": report.baseline_suppressed_count,
-            "expired_suppressions": report.expired_suppressions,
-            "path_filtered": report.path_filtered,
-            "path_downgraded": report.path_downgraded,
-            "by_rule": [row.to_dict() for row in summarize_rules(report)],
-            "owasp_asi_score": posture.score if posture is not None else 100,
-            "owasp_asi_grade": posture.grade if posture is not None else "A",
-            "attack_chains": [ch.to_dict() for ch in chains],
-            "findings": enriched_findings,
-        }, indent=2) + "\n"
+        if details is report and opts.json_out:
+            output_str = native_json
+        else:
+            output_str = scan_json(report, details, chains, posture, day.isoformat(), scope)
     elif opts.format == "sarif":
         output_str = artifacts["report.sarif"] if details is report else sarif_to_json(
             build_sarif_report(details, repo_root=base_dir)
@@ -486,7 +474,14 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
             return 2
 
     write_artifacts(
-        artifacts, bundle_out=opts.bundle_out, sarif_out=opts.sarif_out, html_out=opts.html_out,
+        artifacts, bundle_out=opts.bundle_out,
+        sidecars={
+            "report.sarif": (opts.sarif_out, artifacts.get("report.sarif", "")),
+            "report.html": (opts.html_out, artifacts.get("report.html", "")),
+            "report.json": (opts.json_out, native_json),
+            "baseline": (opts.write_baseline, baseline_json),
+        },
+        github_output=opts.github_output, inputs=context, baseline_input=baseline_input,
     )
     if opts.github_output:
         _write_github_output(opts.github_output, report, posture=posture)

@@ -76,9 +76,14 @@ jobs:
                       continue
               elif inside:
                   captured.append(line)
-          notes = "\n".join(captured).strip() or ("Release " + tag + ".")
-          out_file = Path(os.environ["RUNNER_TEMP"]) / "release_notes.md"
-          out_file.write_text(notes + "\n", encoding="utf-8")
+          section = "\n".join(captured).strip()
+          heading, _, notes = section.partition("\n")
+          title = heading.removeprefix("### ").strip()
+          if not heading.startswith("### ") or not title or not notes.strip():
+              raise SystemExit("Expected a release headline and notes in CHANGELOG.md for " + tag)
+          output = Path(os.environ["RUNNER_TEMP"])
+          (output / "release_title.txt").write_text(tag + " — " + title, encoding="utf-8")
+          (output / "release_notes.md").write_text(notes.strip() + "\n", encoding="utf-8")
           PY
 
       - name: Publish only if the release is absent
@@ -94,7 +99,7 @@ jobs:
           fi
           ASSET_DIR="${RUNNER_TEMP}/apf_release_assets"
           gh release create "${TAG}" \
-            --title "${TAG}" \
+            --title "$(cat "${RUNNER_TEMP}/release_title.txt")" \
             --notes-file "${RUNNER_TEMP}/release_notes.md" \
             --verify-tag \
             "${ASSET_DIR}/aibom.cdx.json" \

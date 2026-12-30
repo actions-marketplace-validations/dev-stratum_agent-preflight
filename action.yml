@@ -1,5 +1,5 @@
 name: "Agent Preflight Security Gate"
-description: "Zero-dependency AI/MCP security, OWASP ASI posture, attack chains, CycloneDX AI-BOM, lockfile & LLM migration gate."
+description: "Check model migrations, MCP settings and agent workflows offline. Export SARIF and complete JSON reports for review."
 author: "dev-stratum"
 branding:
   icon: "shield"
@@ -22,6 +22,10 @@ inputs:
     description: "Minimum severity that fails scan: error, warning, note, or none."
     required: false
     default: "error"
+  json-out:
+    description: "Write the complete native JSON scan for diff-reports, even when max-findings limits logs."
+    required: false
+    default: ""
   sarif-out:
     description: "Optional path to write a SARIF 2.1.0 report alongside stdout output."
     required: false
@@ -138,6 +142,7 @@ runs:
         APF_PATHS: ${{ inputs.paths }}
         APF_FORMAT: ${{ inputs.format }}
         APF_FAIL_ON: ${{ inputs.fail-on }}
+        APF_JSON_OUT: ${{ inputs.json-out }}
         APF_SARIF_OUT: ${{ inputs.sarif-out }}
         APF_HTML_OUT: ${{ inputs.html-out }}
         APF_BUNDLE_OUT: ${{ inputs.bundle-out }}
@@ -222,6 +227,9 @@ runs:
         )
         if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
           ARGS+=("--github-output" "${GITHUB_OUTPUT}")
+        fi
+        if [[ -n "${APF_JSON_OUT}" ]]; then
+          ARGS+=("--json-out" "${APF_JSON_OUT}")
         fi
         if [[ -n "${APF_SARIF_OUT}" ]]; then
           ARGS+=("--sarif-out" "${APF_SARIF_OUT}")

@@ -2,6 +2,36 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.7.1] - 2026-12-30
+
+### Complete reports for migration reviews
+
+A short CI log can now accompany a complete scan. Use `--json-out` with any scan format, or `json-out` in the GitHub Action. The saved report keeps all findings in the selected scope even when `--max-findings` limits the display.
+
+```bash
+agent-preflight --format summary --json-out before.json --fail-on none --reference-date 2026-12-30 src
+# Apply the migration, then scan the same paths again.
+agent-preflight --format summary --json-out after.json --fail-on none --reference-date 2026-12-30 src
+agent-preflight diff-reports before.json after.json --fail-on warning
+```
+
+### What changed
+
+- `diff-reports --fail-on` gates new and escalated findings at the chosen severity. The default still includes notes. Inconsistent counts, truncated reports and mixed full, staged or diff modes return exit code 2.
+- Python inventory follows local string assignments into request arguments and dictionaries. Custom retirement policies also cover matching dated snapshots. Both changes can surface deadlines missed by earlier inventory runs.
+- CycloneDX records the policy date alongside the tool version. This changes the serial number when the reference date changes.
+- The CLI checks output paths for conflicts and prepares reports in temporary files before replacing existing reports.
+
+### Upgrading
+
+Use `dev-stratum/agent-preflight@v0.7.1` in Actions or run the CLI from the tagged checkout. Existing reports without `scan_scope` are treated as full scans. Regenerate older staged or diff reports before comparing them. The seven-file bundle and the default scan threshold are unchanged.
+
+### Release files
+
+The AI-BOM covers this project's source, integrations and SDKs. The OWASP scorecard also includes the reviewed project instructions and CI workflows. Both use the tagged commit date. Download both reports and `SHA256SUMS.txt` to one directory and run `sha256sum --check SHA256SUMS.txt` there.
+
+[Full changes](https://github.com/dev-stratum/agent-preflight/compare/v0.7.0...v0.7.1) · [Usage guide](https://github.com/dev-stratum/agent-preflight/blob/v0.7.1/README.md)
+
 ## [0.7.0] - 2026-12-29
 
 ### Review changes with less noise

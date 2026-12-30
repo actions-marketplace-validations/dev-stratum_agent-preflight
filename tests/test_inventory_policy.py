@@ -36,6 +36,78 @@ def test_inventory_migration_horizon_and_project_overrides(
     assert main(["--reference-date", "2026-12-32", "."]) == 2
 
 
+def test_named_python_request_deadline_matches_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "app.py").write_text(
+        'choice = "gpt-4o"\n'
+        'client.responses.create(model=choice, input=[])\n',
+        encoding="utf-8",
+    )
+    args = ["--no-config", "--format", "json", "--reference-date", "2027-01-14", "."]
+    assert main(args) == 1
+    assert [row["line"] for row in json.loads(capsys.readouterr().out)["findings"]] == [2]
+    assert main(["inventory", "--fail-within", "0", *args]) == 1
+    row = json.loads(capsys.readouterr().out)["models"][0]
+    assert row["model_id"] == "gpt-4o" and row["locations"] == ["app.py:2"]
+
+
+def test_python_inventory_uses_the_binding_at_each_request(tmp_path: Path) -> None:
+    source = tmp_path / "app.py"
+    source.write_text(
+        'def send():\n'
+        '    choice: str = "gpt-4o"\n'
+        '    alias = choice\n'
+        '    choice = "gpt-4.1"\n'
+        '    payload = {"model": alias}\n'
+        '    client.responses.create(model=choice, input=[])\n'
+        '    choice = pick()\n'
+        '    return client.responses.create(model=choice, input=[])\n',
+        encoding="utf-8",
+    )
+    inv = build_inventory([source], root_dir=tmp_path)
+    assert {m.model_id: m.locations for m in inv.models} == {
+        "gpt-4o": ("app.py:5",), "gpt-4.1": ("app.py:6",),
+    }
+
+
+@pytest.mark.parametrize("use", [
+    "def send(choice):\n    return client.responses.create(model=choice)",
+    "lambda choice: client.responses.create(model=choice)",
+    "[client.responses.create(model=choice) for choice in values]",
+    "if condition:\n    choice = pick()\nclient.responses.create(model=choice)",
+    "choice, other = pair\nclient.responses.create(model=choice)",
+    "del choice\nclient.responses.create(model=choice)",
+])
+def test_python_inventory_drops_ambiguous_or_shadowed_names(tmp_path: Path, use: str) -> None:
+    source = tmp_path / "app.py"
+    source.write_text('choice = "gpt-4o"\n' + use + "\n", encoding="utf-8")
+    assert build_inventory([source], root_dir=tmp_path).models == []
+
+
+def test_custom_snapshot_deadline_matches_config_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    policy = {"custom_retirements": {"team-model": {"sunset": "2027-01-03", "replacement": "team-next"}}}
+    (tmp_path / ".preflight.json").write_text(json.dumps(policy), encoding="utf-8")
+    config = tmp_path / ".codex" / "config.toml"
+    config.parent.mkdir()
+    config.write_text(
+        'model = "provider/team-model-2026-01-01"\n'
+        'review_model = "team-model-experimental"\n',
+        encoding="utf-8",
+    )
+    args = ["--format", "json", "--reference-date", "2027-01-03", "."]
+    assert main(args) == 1
+    assert [f["rule_id"] for f in json.loads(capsys.readouterr().out)["findings"]] == ["APF001"]
+    assert main(["inventory", "--fail-within", "0", *args]) == 1
+    rows = json.loads(capsys.readouterr().out)["models"]
+    assert [(row["model_id"], row["days_remaining"]) for row in rows] == [("team-model-2026-01-01", 0)]
+    assert rows[0]["locations"] == [".codex/config.toml:1"]
+
+
 def test_codex_profiles_and_anthropic_json_inventory(tmp_path: Path) -> None:
     config = tmp_path / ".codex" / "config.toml"
     config.parent.mkdir()
