@@ -6,8 +6,9 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Sequence
 
+from agent_preflight.reporting import markdown_cell
 from agent_preflight.stream_gate import McpPolicyError, McpToolFirewall
 
 _DEEP_POISON_RE = re.compile(
@@ -47,16 +48,32 @@ class McpAuditReport:
         }
 
 
-def _extract_tool_list(raw_obj: object) -> list[dict[str, object]] | None:
-    if isinstance(raw_obj, list):
-        return [item for item in raw_obj if isinstance(item, dict)]
-    if isinstance(raw_obj, dict):
-        if isinstance(raw_obj.get("tools"), list):
-            return [item for item in raw_obj["tools"] if isinstance(item, dict)]
-        result_obj = raw_obj.get("result")
-        if isinstance(result_obj, dict) and isinstance(result_obj.get("tools"), list):
-            return [item for item in result_obj["tools"] if isinstance(item, dict)]
-    return None
+def _extract_tool_list(raw_obj: object) -> dict[str, dict[str, object]]:
+    """Read one complete turn without dropping malformed or duplicate definitions."""
+    payload = raw_obj
+    if isinstance(raw_obj, dict) and "result" in raw_obj:
+        payload = raw_obj["result"]
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a JSON-RPC result object with a tools list.")
+    if isinstance(payload, dict):
+        if payload.get("nextCursor"):
+            raise ValueError("Expected a complete snapshot. Combine all pages of this turn first.")
+        payload = payload.get("tools")
+    if not isinstance(payload, list):
+        raise ValueError("Expected a tools list or JSON-RPC result.tools.")
+    tools: dict[str, dict[str, object]] = {}
+    for index, item in enumerate(payload):
+        if not isinstance(item, dict):
+            raise ValueError(f"Tool {index} must be an object.")
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip() or name != name.strip():
+            raise ValueError(f"Tool {index} needs a non-empty name without surrounding whitespace.")
+        if name in tools:
+            raise ValueError(f"Tool {index} duplicates another name in this snapshot.")
+        if not isinstance(item.get("description", ""), str) or not isinstance(item.get("inputSchema", {}), dict):
+            raise ValueError(f"Invalid description or input schema for tool {index}.")
+        tools[name] = item
+    return tools
 
 
 def _scan_nested_strings(node: object, location: str, tool_name: str, turn: int) -> list[dict[str, object]]:
@@ -86,62 +103,51 @@ def audit_mcp_snapshots(snapshot_files: Sequence[Path]) -> McpAuditReport:
     drift: list[dict[str, object]] = []
     errors: list[str] = []
     seen_tools: set[str] = set()
-    prev_defs: dict[str, Mapping[str, object]] = {}
+    initial: dict[str, dict[str, object]] | None = None
+    if not snapshot_files:
+        errors.append("Expected at least one snapshot.")
 
     for turn_idx, snap_file in enumerate(snapshot_files, start=1):
         try:
-            loaded = json.loads(snap_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            errors.append(f"{snap_file.as_posix()}: {exc}")
+            loaded = json.loads(snap_file.read_text(encoding="utf-8-sig"))
+            tools = _extract_tool_list(loaded)
+        except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
+            errors.append(f"Turn {turn_idx} ({snap_file.name}) cannot be read as a UTF-8 JSON snapshot.")
             continue
-        tools = _extract_tool_list(loaded)
-        if tools is None:
-            errors.append(f"{snap_file.as_posix()}: expected JSON tools list or JSON-RPC result.tools.")
+        except ValueError as exc:
+            errors.append(f"Turn {turn_idx} ({snap_file.name}) {exc}")
             continue
 
-        for tdef in tools:
-            tname = str(tdef.get("name", "") or "").strip()
-            if not tname:
-                errors.append(f"turn {turn_idx}: tool entry missing name.")
-                continue
-            seen_tools.add(tname)
-            poisoning.extend(_scan_nested_strings(tdef.get("description", ""), "description", tname, turn_idx))
-            poisoning.extend(_scan_nested_strings(tdef.get("inputSchema", {}), "inputSchema", tname, turn_idx))
+        seen_tools.update(tools)
+        for name, definition in tools.items():
+            for key in ("description", "inputSchema"):
+                poisoning.extend(_scan_nested_strings(definition.get(key), key, name, turn_idx))
 
         if turn_idx == 1:
+            initial = tools
             try:
-                firewall.pin_tools(tools)
+                firewall.pin_tools(tools.values())
             except McpPolicyError as exc:
-                poisoning.append({"turn": 1, "tool": "<pin>", "field": "metadata", "match": str(exc)})
-            for tdef in tools:
-                tname = str(tdef.get("name", "") or "").strip()
-                if tname:
-                    prev_defs[tname] = tdef
-        else:
-            for tdef in tools:
-                tname = str(tdef.get("name", "") or "").strip()
-                if not tname:
-                    continue
-                if tname not in prev_defs:
-                    drift.append({"turn": turn_idx, "tool": tname, "kind": "unexpected_tool_added"})
-                    continue
-                old_def = prev_defs[tname]
-                changed_fields: list[str] = []
-                for field_key in ("description", "inputSchema"):
-                    if json.dumps(old_def.get(field_key), sort_keys=True) != json.dumps(tdef.get(field_key), sort_keys=True):
-                        changed_fields.append(field_key)
-                if changed_fields:
-                    drift.append({
-                        "turn": turn_idx,
-                        "tool": tname,
-                        "kind": "delayed_rug_pull_mutation",
-                        "fields": changed_fields,
-                    })
-                try:
-                    firewall.verify_tools([tdef])
-                except McpPolicyError:
-                    # Already recorded deterministically above.
-                    pass
+                if not poisoning:
+                    poisoning.append({"turn": 1, "tool": "<pin>", "field": "metadata", "match": str(exc)})
+            continue
+        if initial is None:
+            continue
+        for name in sorted(initial.keys() - tools.keys()):
+            drift.append({"turn": turn_idx, "tool": name, "kind": "tool_removed"})
+        for name in sorted(tools):
+            if name not in initial:
+                drift.append({"turn": turn_idx, "tool": name, "kind": "unexpected_tool_added"})
+                continue
+            changed = [
+                key for key, default in (("description", ""), ("inputSchema", {}))
+                if json.dumps(initial[name].get(key, default), sort_keys=True)
+                != json.dumps(tools[name].get(key, default), sort_keys=True)
+            ]
+            if changed:
+                drift.append({
+                    "turn": turn_idx, "tool": name, "kind": "delayed_rug_pull_mutation", "fields": changed,
+                })
 
     failed = bool(poisoning or drift or errors)
     grade = "A" if not failed else ("F" if (poisoning or drift) else "C")
@@ -174,7 +180,7 @@ def format_mcp_audit_markdown(audit: McpAuditReport) -> str:
             "| :--- | :--- | :--- | :--- |",
         ])
         for item in audit.poisoning_findings:
-            lines.append(f"| {item['turn']} | `{item['tool']}` | `{item['field']}` | `{item['match']}` |")
+            lines.append(f"| {item['turn']} | `{markdown_cell(item['tool'])}` | `{markdown_cell(item['field'])}` | `{markdown_cell(item['match'])}` |")
         lines.append("")
     if audit.drift_events:
         lines.extend([
@@ -186,12 +192,12 @@ def format_mcp_audit_markdown(audit: McpAuditReport) -> str:
         for ev in audit.drift_events:
             raw_fields = ev.get("fields")
             f_txt = ", ".join(str(x) for x in raw_fields) if isinstance(raw_fields, list) else "-"
-            lines.append(f"| {ev['turn']} | `{ev['tool']}` | `{ev['kind']}` | {f_txt} |")
+            lines.append(f"| {ev['turn']} | `{markdown_cell(ev['tool'])}` | `{ev['kind']}` | {f_txt} |")
         lines.append("")
     if audit.errors:
         lines.append("## Errors")
         lines.append("")
         for err in audit.errors:
-            lines.append(f"- {err}")
+            lines.append(f"- {markdown_cell(err)}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
-from agent_preflight.clike_lexer import CLikeToken, tokenize_clike
+from agent_preflight.clike_lexer import CLikeToken, index_bindings, index_objects, request_contexts, tokenize_clike
 from agent_preflight.models import Category, Finding, FunctionSummary, Severity, TaintHop
 from agent_preflight.rules import (
     CLAUDE_HAIKU_55_CLIFF_THRESHOLD,
@@ -25,14 +24,14 @@ from agent_preflight.rules import (
     has_unicode_tag_smuggling,
     is_always_on_thinking_claude,
     is_anthropic_model,
+    is_anthropic_report_endpoint,
     match_retired_model,
     normalize_model_key,
     resolve_retirement_status,
+    retired_route,
 )
+from agent_preflight.suppressions import check_suppression, parse_suppressions
 
-_SUPPRESS_RE = re.compile(r"//\s*preflight:\s*ignore(?:\[([A-Z0-9,\s]+)\])?([^\r\n]*)", re.IGNORECASE)
-_OWNER_RE = re.compile(r"\bowner=([^\s]+)", re.IGNORECASE)
-_EXPIRES_RE = re.compile(r"\bexpires=(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
 _TAINT_PARAM_RE = re.compile(
     r"^(?:path|filePath|file_path|filename|url|targetUrl|target_url|cmd|command|query|body|payload|req|request|userInput|user_input|toolArgs|tool_args|rawTarget)$",
     re.IGNORECASE,
@@ -44,53 +43,6 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 _HIDDEN_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 _NON_LOOPBACK_HTTP_RE = re.compile(r"(?i)^http://(?!localhost\b|127\.0\.0\.1\b|\[::1\])")
-_REPORT_ENDPOINT_HINTS: tuple[str, ...] = ("organizations/usage_report", "organizations/cost_report")
-
-
-@dataclass(frozen=True)
-class _Suppression:
-    rule_ids: set[str] | None
-    owner: str = ""
-    expires: date | None = None
-
-
-def _parse_suppressions(raw_lines: list[str]) -> dict[int, _Suppression]:
-    suppressed: dict[int, _Suppression] = {}
-    for idx, line_txt in enumerate(raw_lines, start=1):
-        hit = _SUPPRESS_RE.search(line_txt)
-        if not hit:
-            continue
-        raw_ids = hit.group(1)
-        tail = hit.group(2) or ""
-        ids = {part.strip().upper() for part in raw_ids.split(",") if part.strip()} if raw_ids else None
-        owner_hit = _OWNER_RE.search(tail)
-        exp_hit = _EXPIRES_RE.search(tail)
-        exp_date: date | None = None
-        if exp_hit:
-            try:
-                exp_date = date.fromisoformat(exp_hit.group(1))
-            except ValueError:
-                exp_date = None
-        suppressed[idx] = _Suppression(
-            rule_ids=ids,
-            owner=owner_hit.group(1) if owner_hit else "",
-            expires=exp_date,
-        )
-    return suppressed
-
-
-def _check_suppression(suppressed: dict[int, _Suppression], line_no: int, rule_id: str, today: date) -> tuple[bool, str]:
-    for cand in (line_no, line_no - 1):
-        entry = suppressed.get(cand)
-        if entry is None:
-            continue
-        if entry.rule_ids is not None and rule_id not in entry.rule_ids:
-            continue
-        if entry.expires is not None and today > entry.expires:
-            owner_txt = f" (owner={entry.owner})" if entry.owner else ""
-            return (False, f" [EXPIRED suppression on {entry.expires.isoformat()}{owner_txt}]")
-        return (True, "")
-    return (False, "")
 
 
 def _match_brace_end(tokens: list[CLikeToken], open_idx: int) -> int:
@@ -126,15 +78,37 @@ def _skip_rust_test_ranges(tokens: list[CLikeToken]) -> set[int]:
             and tokens[i + 2].value == "cfg" and tokens[i + 3].value == "(" and tokens[i + 4].value == "test"
         ):
             j = i + 5
-            while j < len(tokens) and tokens[j].value != "{":
+            while j < len(tokens) and tokens[j].value not in ("{", ";"):
                 j += 1
-            if j < len(tokens):
+            if j < len(tokens) and tokens[j].value == "{":
                 end_b = _match_brace_end(tokens, j)
                 skipped.update(range(j, end_b + 1))
                 i = end_b + 1
                 continue
         i += 1
     return skipped
+
+
+def _rust_test_bodies(tokens: list[CLikeToken]) -> set[int]:
+    """Locate test functions for panic warnings without ignoring the rest of the file."""
+    bodies: set[int] = set()
+    for i, tok in enumerate(tokens):
+        if tok.value != "#" or i + 3 >= len(tokens) or tokens[i + 1].value != "[":
+            continue
+        j = i + 2
+        while j + 1 < len(tokens) and tokens[j].kind == "IDENT" and tokens[j + 1].value == "::":
+            j += 2
+        if j + 1 >= len(tokens) or tokens[j].value != "test" or tokens[j + 1].value not in ("]", "("):
+            continue
+        while j < len(tokens) and tokens[j].value not in ("fn", ";", "{", "}"):
+            j += 1
+        if j == len(tokens) or tokens[j].value != "fn":
+            continue
+        while j < len(tokens) and tokens[j].value not in ("{", ";"):
+            j += 1
+        if j < len(tokens) and tokens[j].value == "{":
+            bodies.update(range(j, _match_brace_end(tokens, j) + 1))
+    return bodies
 
 
 def _extract_fn_params(tokens: list[CLikeToken], start_idx: int, lang: str) -> list[str]:
@@ -218,14 +192,6 @@ def _find_obj_prop(tokens: list[CLikeToken], open_brace: int, close_brace: int, 
     return None
 
 
-def _resolve_str_tok(tok: CLikeToken, str_env: dict[str, str]) -> str | None:
-    if tok.kind == "STR":
-        return tok.str_value
-    if tok.kind == "IDENT":
-        return str_env.get(tok.value)
-    return None
-
-
 def scan_clike_source(
     raw_src: str,
     file_label: str,
@@ -240,7 +206,9 @@ def scan_clike_source(
     """Scan TS/TSX/JS, Go, or Rust code and return (findings, suppressed_count)."""
     today = reference_date if reference_date is not None else datetime.now(timezone.utc).date()
     raw_lines = raw_src.splitlines()
-    suppressed_map = _parse_suppressions(raw_lines)
+    comments: list[tuple[int, int, str]] = []
+    tokens = tokenize_clike(raw_src, lang=lang, line_comments=comments)
+    suppressed_map = parse_suppressions(raw_lines, comments)
     findings: list[Finding] = []
     suppressed_count = 0
 
@@ -258,7 +226,7 @@ def scan_clike_source(
         taint_hops: tuple[TaintHop, ...] = (),
     ) -> None:
         nonlocal suppressed_count
-        is_sup, exp_note = _check_suppression(suppressed_map, line_no, rule_id, today)
+        is_sup, exp_note = check_suppression(suppressed_map, line_no, rule_id, today)
         if is_sup:
             suppressed_count += 1
             return
@@ -281,10 +249,11 @@ def scan_clike_source(
             reachability=reach,
             verify_command=f"python -m agent_preflight --only-rules {rule_id} .",
             evidence=snippet,
+            suppression_expired=bool(exp_note),
         ))
 
-    tokens = tokenize_clike(raw_src, lang=lang)
     rust_test_skip = _skip_rust_test_ranges(tokens) if lang == "rs" else set()
+    test_bodies = _rust_test_bodies(tokens) if lang == "rs" else set()
     str_env: dict[str, str] = dict(initial_str_vars or {})
     num_env: dict[str, int] = dict(initial_num_vars or {})
     summaries: dict[str, FunctionSummary] = dict(callee_summaries or {})
@@ -299,16 +268,28 @@ def scan_clike_source(
     has_oauth_ctx = any(k in raw_low for k in ("exchange_code", "exchangecode", "token_endpoint", "/oauth/token"))
     has_iss_check = any(k in raw_low for k in ("validateoauthissuer", "validate_issuer", "allowedissuer", "expectedissuer", '"iss"'))
     has_hmac_verify = any(k in raw_low for k in ("hmac.equal", "timingsafeequal", "verify_state_handle", "verifystatehandle"))
-    has_responses_ctx = "responses.create" in raw_low or "responses.stream" in raw_low
-    has_chat_ctx = "chat.completions.create" in raw_low
+    objects = index_objects(tokens, lang)
+    bindings = index_bindings(tokens)
+    api_calls = request_contexts(tokens, bindings)
 
-    for i in range(len(tokens) - 3):
-        t0, t1, t2, t3 = tokens[i], tokens[i + 1], tokens[i + 2], tokens[i + 3]
-        if t0.kind == "IDENT" and t0.value in ("const", "let", "var") and t1.kind == "IDENT" and t2.value in ("=", ":="):
-            if t3.kind == "STR":
-                str_env[t1.value] = t3.str_value
-            elif t3.kind == "NUM" and t3.value.replace("_", "").isdigit():
-                num_env[t1.value] = int(t3.value.replace("_", ""))
+    def string_value(index: int) -> str | None:
+        bound = bindings.get(index, index)
+        if bound < 0:
+            return None
+        token = tokens[bound]
+        if token.kind == "STR":
+            return token.str_value
+        return str_env.get(token.value) if token.kind == "IDENT" else None
+
+    def number_value(index: int) -> int | None:
+        bound = bindings.get(index, index)
+        if bound < 0:
+            return None
+        token = tokens[bound]
+        digits = token.value.replace("_", "")
+        if token.kind == "NUM" and digits.isdecimal() and len(digits) < 20:
+            return int(digits)
+        return num_env.get(token.value) if token.kind == "IDENT" else None
 
     for i, tok in enumerate(tokens):
         if i in rust_test_skip:
@@ -324,16 +305,17 @@ def scan_clike_source(
             for label, pat in _SECRET_PATTERNS:
                 if pat.search(sval):
                     emit("APF302", Severity.ERROR, Category.SECURITY, f"Hardcoded {label} detected in source.", tok.line, "Load secrets from environment variables.", col=tok.col, cwe="CWE-798")
-            for ep, (ep_date, ep_msg) in RETIRED_API_ENDPOINTS.items():
-                if ep in sval:
-                    status, sev, _days = resolve_retirement_status(ep_date, today)
-                    emit("APF001", sev, Category.MIGRATION, f"Endpoint '{ep}' {status} ({ep_date}): {ep_msg}", tok.line, ep_msg, col=tok.col)
+            ep = retired_route(sval)
+            if ep is not None and not prev_is_cmp:
+                ep_date, ep_msg = RETIRED_API_ENDPOINTS[ep]
+                status, sev, _days = resolve_retirement_status(ep_date, today)
+                emit("APF001", sev, Category.MIGRATION, f"Endpoint '{ep}' {status} ({ep_date}): {ep_msg}", tok.line, ep_msg, col=tok.col)
             mcp_msg = DEPRECATED_MCP_METHODS.get(sval.strip().lower())
             if not prev_is_cmp and mcp_msg is not None:
                 emit("APF306", Severity.WARNING, Category.SECURITY, f"Deprecated MCP RPC '{sval.strip()}': {mcp_msg}", tok.line, mcp_msg, col=tok.col, cwe="CWE-345")
             if not prev_is_cmp and sval.strip().lower() == "thinking_delta" and ("claude-opus-5-6" in raw_low or "claude-sonnet-5-6" in raw_low):
                 emit("APF009", Severity.NOTE, Category.MIGRATION, "Thinking summaries no longer stream on Claude Opus 5.6 / Sonnet 5.6 (empty thinking_delta keepalives arrive ~1/sec; full summary arrives at block end).", tok.line, "Reset idle timeouts on any event and opt into beta display='titles' for live progress.", col=tok.col)
-            if not prev_is_cmp and any(ep_tok in sval.lower() for ep_tok in _REPORT_ENDPOINT_HINTS) and ("api.anthropic.com" in raw_low or "anthropic" in raw_low):
+            if not prev_is_cmp and is_anthropic_report_endpoint(sval, provider_context="anthropic" in raw_low):
                 emit("APF009", Severity.NOTE, Category.MIGRATION, "Claude Enterprise usage/cost reports can return null for model, product, and context_window (since Nov 1, 2026 UTC).", tok.line, "Handle null values safely and refresh saved Nov/Dec 2026 report rows.", col=tok.col)
             if not prev_is_cmp and sval.strip().lower() == "x-api-key" and ("api.anthropic.com" in raw_low or "claude-" in raw_low):
                 emit("APF009", Severity.NOTE, Category.MIGRATION, "Anthropic API 2026-10-21 SDK majors send Authorization: Bearer instead of X-Api-Key.", tok.line, "Confirm compatibility with Authorization: Bearer when upgrading to SDK 2.0 / 2026-10-21.", col=tok.col)
@@ -351,7 +333,7 @@ def scan_clike_source(
 
         if lang == "rs" and tok.kind == "PUNCT" and tok.value == "." and i + 2 < len(tokens):
             meth = tokens[i + 1]
-            if meth.kind == "IDENT" and meth.value in ("unwrap", "expect") and tokens[i + 2].value == "(":
+            if i not in test_bodies and meth.kind == "IDENT" and meth.value in ("unwrap", "expect") and tokens[i + 2].value == "(":
                 emit("APF104", Severity.WARNING, Category.RELIABILITY, f"Rust '.{meth.value}()' can panic in production.", meth.line, "Propagate errors with '?' or match/unwrap_or_else.", col=meth.col, cwe="CWE-248")
 
         if lang == "go" and tok.kind == "IDENT" and tok.value == "http" and i + 3 < len(tokens):
@@ -362,16 +344,21 @@ def scan_clike_source(
 
         if lang == "go" and tok.kind == "IDENT" and tok.value == "_" and i + 3 < len(tokens):
             if tokens[i + 1].value == "=" and tokens[i + 2].kind == "IDENT":
-                is_call = False
-                for look in range(i + 2, min(i + 6, len(tokens))):
-                    if tokens[look].value == "(":
-                        is_call = True
-                        break
-                    if tokens[look].value in (";", "}", "\n"):
-                        break
+                # An unrelated call on the next line is not part of this assignment.
+                j = i + 3
+                callee = tokens[i + 2].value
+                if j + 1 < len(tokens) and tokens[j].value == "." and tokens[j + 1].kind == "IDENT":
+                    callee += "." + tokens[j + 1].value
+                    j += 2
+                is_call = j < len(tokens) and tokens[j].value == "(" and tokens[j].line == tokens[j - 1].line
                 prev_comma = i > 0 and tokens[i - 1].value == ","
                 is_hash_write = prev_comma and tokens[i + 2].value in ("mac", "hash", "buf", "sb", "h")
-                if is_call and not is_hash_write:
+                pure_value = callee in {
+                    "len", "cap", "make", "new", "append", "copy", "string", "int", "bool", "float64",
+                    "fmt.Sprint", "fmt.Sprintf", "fmt.Sprintln", "time.Now", "time.Since", "time.Until",
+                    "strings.TrimSpace", "strings.Join", "strings.Split", "context.Background",
+                }
+                if is_call and not is_hash_write and not pure_value:
                     emit("APF102", Severity.WARNING, Category.RELIABILITY, "Go error return value discarded via '_ = ...()'.", tok.line, "Check and handle returned errors explicitly.", col=tok.col, cwe="CWE-390", conf="medium")
 
         if lang == "js" and tok.kind == "IDENT" and tok.value == "catch":
@@ -392,13 +379,12 @@ def scan_clike_source(
                     if not (body_vals & {"break", "return", "throw", "panic"}):
                         emit("APF104", Severity.WARNING, Category.RELIABILITY, "Unbounded 'while (true)' loop lacks break/return.", tok.line, "Add an explicit step budget or termination guard.", col=tok.col, cwe="CWE-835", conf="medium")
 
-        if tok.kind == "PUNCT" and tok.value == "{":
-            end_b = _match_brace_end(tokens, i)
-            if end_b - i > 200:
-                continue
-            model_idx = _find_obj_prop(tokens, i, end_b, "model")
+        if i in objects:
+            obj = objects[i]
+            end_b = obj.end
+            model_idx = obj.fields.get("model")
             if model_idx is not None and model_idx < end_b:
-                model_val = _resolve_str_tok(tokens[model_idx], str_env)
+                model_val = string_value(model_idx)
                 if model_val is not None:
                     hit = match_retired_model(model_val, extra_retirements=extra_retirements, reference_date=today)
                     if hit is not None:
@@ -407,35 +393,36 @@ def scan_clike_source(
                         emit("APF001", sev, Category.MIGRATION, f"Model '{model_val}' {timing}; migrate to {repl_note}.", tokens[model_idx].line, f"Replace '{model_val}' with {repl_note.split(' (', 1)[0]}.", col=tokens[model_idx].col)
 
                     model_norm = normalize_model_key(model_val)
-                    tools_idx = _find_obj_prop(tokens, i, end_b, "tools")
-                    if has_chat_ctx and tools_idx is not None:
+                    contexts = api_calls.get(i, set())
+                    tools_idx = obj.fields.get("tools")
+                    if "chat" in contexts and tools_idx is not None:
                         if model_norm in RESPONSES_ONLY_TOOL_MODELS:
                             emit("APF002", Severity.ERROR, Category.MIGRATION, f"Model '{model_val}' does not support tools on chat.completions.", tokens[tools_idx].line, "Migrate to responses.create.", col=tokens[tools_idx].col)
                         elif model_norm == GPT6_LUNA_MODEL:
-                            eff_i = _find_obj_prop(tokens, i, end_b, "reasoning_effort")
-                            eff_v = _resolve_str_tok(tokens[eff_i], str_env) if eff_i is not None and eff_i < end_b else None
+                            eff_i = obj.fields.get("reasoning_effort")
+                            eff_v = string_value(eff_i) if eff_i is not None and eff_i < end_b else None
                             if eff_v != "none":
                                 emit("APF002", Severity.ERROR, Category.MIGRATION, "gpt-6-luna supports chat.completions tools only with reasoning_effort='none'.", tokens[tools_idx].line, "Set reasoning_effort: 'none' or migrate to responses.create.", col=tokens[tools_idx].col)
 
                     if model_norm in GPT62_PLUS_MODELS:
                         for bad_p in GPT62_UNSUPPORTED_PARAMS:
-                            p_i = _find_obj_prop(tokens, i, end_b, bad_p)
+                            p_i = obj.fields.get(bad_p)
                             if p_i is not None:
                                 emit("APF003", Severity.ERROR, Category.MIGRATION, f"Parameter '{bad_p}' is rejected on '{model_val}'.", tokens[p_i].line, f"Remove '{bad_p}'.", col=tokens[p_i].col)
-                        inst_i = _find_obj_prop(tokens, i, end_b, "instructions")
+                        inst_i = obj.fields.get("instructions")
                         if inst_i is not None:
                             emit("APF006", Severity.WARNING, Category.MIGRATION, f"Top-level 'instructions' is NOT prompt-cached on '{model_val}'.", tokens[inst_i].line, "Move reusable instructions into the first developer message in input.", col=tokens[inst_i].col)
-                        pers_i = _find_obj_prop(tokens, i, end_b, "persistent")
+                        pers_i = obj.fields.get("persistent")
                         if pers_i is not None and pers_i < end_b and tokens[pers_i].value == "true":
-                            has_bounds = any(_find_obj_prop(tokens, i, end_b, bk) is not None for bk in ("max_turns", "max_steps", "timeout", "approval_policy"))
+                            has_bounds = any(obj.fields.get(bk) is not None for bk in ("max_turns", "max_steps", "timeout", "approval_policy"))
                             if not has_bounds:
                                 emit("APF008", Severity.WARNING, Category.SECURITY, "Persistent autonomous mode omits max_turns, max_steps, timeout, or approval_policy bounds.", tokens[pers_i].line, "Add explicit turn/time/approval bounds.", col=tokens[pers_i].col, cwe="CWE-250")
-                        r_i = _find_obj_prop(tokens, i, end_b, "reasoning")
+                        r_i = obj.fields.get("reasoning")
                         if r_i is not None and r_i < end_b and tokens[r_i].value == "{":
                             r_end = _match_brace_end(tokens, r_i)
                             eff_i = _find_obj_prop(tokens, r_i, r_end, "effort")
                             if eff_i is not None and eff_i < r_end:
-                                eff_v = _resolve_str_tok(tokens[eff_i], str_env)
+                                eff_v = string_value(eff_i)
                                 if eff_v == "none" and model_norm in NO_NONE_REASONING_MODELS:
                                     emit("APF003", Severity.ERROR, Category.MIGRATION, f"'{model_val}' rejects reasoning.effort='none'.", tokens[eff_i].line, "Use effort: 'low'.", col=tokens[eff_i].col)
                                 elif eff_v == "minimal" and model_norm in NO_MINIMAL_REASONING_MODELS:
@@ -444,13 +431,13 @@ def scan_clike_source(
                                     emit("APF003", Severity.WARNING, Category.MIGRATION, f"Migrate reasoning.effort='minimal' to 'low' on '{model_val}'.", tokens[eff_i].line, "Use effort: 'low'.", col=tokens[eff_i].col)
                             mode_i = _find_obj_prop(tokens, r_i, r_end, "mode")
                             if mode_i is not None and mode_i < r_end and model_norm in GPT63_MODELS:
-                                mv = _resolve_str_tok(tokens[mode_i], str_env)
+                                mv = string_value(mode_i)
                                 if mv == "pro":
                                     emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra removed reasoning.mode='pro'.", tokens[mode_i].line, "Remove mode: 'pro' or switch to 'standard'.", col=tokens[mode_i].col)
                                 elif mv == "persistent":
-                                    if _find_obj_prop(tokens, r_i, r_end, "effort") is not None or _find_obj_prop(tokens, i, end_b, "reasoning_effort") is not None:
+                                    if _find_obj_prop(tokens, r_i, r_end, "effort") is not None or obj.fields.get("reasoning_effort") is not None:
                                         emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra persistent reasoning requires effort / reasoning_effort to be unset.", tokens[mode_i].line, "Remove effort / reasoning_effort when mode='persistent'.", col=tokens[mode_i].col)
-                                    has_bounds = any(_find_obj_prop(tokens, i, end_b, bk) is not None for bk in ("max_turns", "max_steps", "timeout", "approval_policy"))
+                                    has_bounds = any(obj.fields.get(bk) is not None for bk in ("max_turns", "max_steps", "timeout", "approval_policy"))
                                     if not has_bounds:
                                         emit("APF008", Severity.WARNING, Category.SECURITY, "gpt-6.3-astra persistent mode omits turn/time/approval bounds.", tokens[mode_i].line, "Add explicit max_turns/timeout/approval_policy.", col=tokens[mode_i].col, cwe="CWE-250")
                             exp_i = _find_obj_prop(tokens, r_i, r_end, "experimental")
@@ -460,12 +447,12 @@ def scan_clike_source(
                                 if pers_i is not None and pers_i < exp_end and tokens[pers_i].value == "{":
                                     pers_end = _match_brace_end(tokens, pers_i)
                                     dl_i = _find_obj_prop(tokens, pers_i, pers_end, "deadline")
-                                    dl_v = _resolve_str_tok(tokens[dl_i], str_env) if dl_i is not None and dl_i < pers_end else None
+                                    dl_v = string_value(dl_i) if dl_i is not None and dl_i < pers_end else None
                                     if dl_v != "24h":
                                         emit("APF003", Severity.ERROR, Category.MIGRATION, f"gpt-6.3-astra reasoning.experimental.persistent.deadline must be '24h' (got {dl_v!r}).", tokens[pers_i].line, "Set deadline: '24h'.", col=tokens[pers_i].col)
-                                    if _find_obj_prop(tokens, r_i, r_end, "effort") is not None or _find_obj_prop(tokens, i, end_b, "reasoning_effort") is not None:
+                                    if _find_obj_prop(tokens, r_i, r_end, "effort") is not None or obj.fields.get("reasoning_effort") is not None:
                                         emit("APF003", Severity.ERROR, Category.MIGRATION, "gpt-6.3-astra persistent reasoning requires effort / reasoning_effort to be unset.", tokens[pers_i].line, "Remove effort / reasoning_effort when using persistent reasoning.", col=tokens[pers_i].col)
-                                    tools_idx = _find_obj_prop(tokens, i, end_b, "tools")
+                                    tools_idx = obj.fields.get("tools")
                                     has_clock = False
                                     if tools_idx is not None:
                                         for t_k in range(tools_idx, end_b):
@@ -474,12 +461,12 @@ def scan_clike_source(
                                                 break
                                     if not has_clock:
                                         emit("APF003", Severity.WARNING, Category.MIGRATION, "gpt-6.3-astra persistent reasoning expects the hosted 'clock' tool in tools.", tokens[pers_i].line, "Include the hosted clock tool in tools.", col=tokens[pers_i].col)
-                                    has_bounds = any(_find_obj_prop(tokens, i, end_b, bk) is not None for bk in ("max_turns", "max_steps", "timeout", "approval_policy"))
+                                    has_bounds = any(obj.fields.get(bk) is not None for bk in ("max_turns", "max_steps", "timeout", "approval_policy"))
                                     if not has_bounds:
                                         emit("APF008", Severity.WARNING, Category.SECURITY, "gpt-6.3-astra persistent mode omits max_turns, max_steps, timeout, or approval_policy bounds.", tokens[pers_i].line, "Add explicit max_turns/timeout/approval_policy.", col=tokens[pers_i].col, cwe="CWE-250")
-                        st_i = _find_obj_prop(tokens, i, end_b, "service_tier")
+                        st_i = obj.fields.get("service_tier")
                         if st_i is not None and st_i < end_b:
-                            st_v = _resolve_str_tok(tokens[st_i], str_env)
+                            st_v = string_value(st_i)
                             if st_v == "flex":
                                 emit("APF003", Severity.ERROR, Category.MIGRATION, f"'{model_val}' rejects service_tier='flex'.", tokens[st_i].line, "Remove service_tier='flex'.", col=tokens[st_i].col)
                             elif st_v == "ultrafast" and model_norm in GPT63_MODELS:
@@ -488,52 +475,53 @@ def scan_clike_source(
                                 status, _s, days = resolve_retirement_status(ULTRAFAST_DOUBLING_DATE, today)
                                 emit("APF007", Severity.ERROR if status == "shutdown" else Severity.WARNING, Category.MIGRATION, f"GPT-6.2 ultrafast doubles 3x->6x on 2027-03-01 ({days}d).", tokens[st_i].line, "Switch to service_tier: 'fast' or 'auto'.", col=tokens[st_i].col)
 
-                    if has_responses_ctx:
+                    if "responses" in contexts:
                         for legacy_k, repl_k in (("response_format", "text.format"), ("max_tokens", "max_output_tokens"), ("prompt_cache_retention", "prompt_cache_options")):
                             if not is_anthropic_model(model_val):
-                                lk_i = _find_obj_prop(tokens, i, end_b, legacy_k)
+                                lk_i = obj.fields.get(legacy_k)
                                 if lk_i is not None:
                                     emit("APF004", Severity.WARNING, Category.MIGRATION, f"Legacy '{legacy_k}' on responses.create; migrate to {repl_k}.", tokens[lk_i].line, f"Use {repl_k}.", col=tokens[lk_i].col)
 
                     if is_anthropic_model(model_val):
-                        of_i = _find_obj_prop(tokens, i, end_b, "output_format")
+                        of_i = obj.fields.get("output_format")
                         if of_i is not None:
                             emit("APF003", Severity.ERROR, Category.MIGRATION, "Anthropic 'output_format' is deprecated; migrate to output_config.format.", tokens[of_i].line, "Use output_config: { format: ... }.", col=tokens[of_i].col)
-                        if _find_obj_prop(tokens, i, end_b, "max_tokens") is None:
+                        if (
+                            ("messages" in contexts or "messages" in obj.fields)
+                            and "max_tokens" not in obj.fields and not obj.spread
+                        ):
                             emit("APF004", Severity.WARNING, Category.MIGRATION, "Anthropic Messages payload omits required max_tokens.", tokens[model_idx].line, "Set max_tokens explicitly.", col=tokens[model_idx].col)
                         for rem_p in ("temperature", "top_p", "top_k"):
-                            rp_i = _find_obj_prop(tokens, i, end_b, rem_p)
+                            rp_i = obj.fields.get(rem_p)
                             if rp_i is not None:
                                 emit("APF009", Severity.ERROR, Category.MIGRATION, f"Anthropic API 2026-10-21 removes '{rem_p}' (HTTP 400).", tokens[rp_i].line, f"Remove '{rem_p}'.", col=tokens[rp_i].col)
                         if is_always_on_thinking_claude(model_val):
-                            th_i = _find_obj_prop(tokens, i, end_b, "thinking")
+                            th_i = obj.fields.get("thinking")
                             if th_i is not None and th_i < end_b and tokens[th_i].value == "{":
                                 th_end = _match_brace_end(tokens, th_i)
                                 tt_i = _find_obj_prop(tokens, th_i, th_end, "type")
-                                if tt_i is not None and tt_i < th_end and _resolve_str_tok(tokens[tt_i], str_env) == "disabled":
+                                if tt_i is not None and tt_i < th_end and string_value(tt_i) == "disabled":
                                     emit("APF009", Severity.ERROR, Category.MIGRATION, f"Thinking is always on for '{model_val}'; thinking.type='disabled' fails.", tokens[tt_i].line, "Remove thinking: { type: 'disabled' }.", col=tokens[tt_i].col)
-                                if _find_obj_prop(tokens, th_i, th_end, "budget_tokens") is not None or (tt_i is not None and tt_i < th_end and _resolve_str_tok(tokens[tt_i], str_env) == "enabled"):
+                                if _find_obj_prop(tokens, th_i, th_end, "budget_tokens") is not None or (tt_i is not None and tt_i < th_end and string_value(tt_i) == "enabled"):
                                     emit("APF009", Severity.ERROR, Category.MIGRATION, f"Legacy thinking.budget_tokens / type='enabled' returns HTTP 400 on '{model_val}'.", tokens[th_i].line, "Remove legacy thinking flags and tune output_config.effort.", col=tokens[th_i].col)
                         if model_norm.startswith(("claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5")):
-                            th_bt = _find_obj_prop(tokens, i, end_b, "thinking")
+                            th_bt = obj.fields.get("thinking")
                             if th_bt is not None and th_bt < end_b and tokens[th_bt].value == "{":
                                 th_bt_end = _match_brace_end(tokens, th_bt)
                                 tt_bt = _find_obj_prop(tokens, th_bt, th_bt_end, "type")
-                                if tt_bt is not None and tt_bt < th_bt_end and _resolve_str_tok(tokens[tt_bt], str_env) == "between_tools":
+                                if tt_bt is not None and tt_bt < th_bt_end and string_value(tt_bt) == "between_tools":
                                     emit("APF009", Severity.ERROR, Category.MIGRATION, f"'{model_val}' returns HTTP 400 for thinking.type='between_tools'.", tokens[tt_bt].line, "Remove between_tools thinking mode and tune output_config.effort.", col=tokens[tt_bt].col)
                         for tok_k in ("max_input_tokens", "context_window", "max_tokens"):
-                            tk_h = _find_obj_prop(tokens, i, end_b, tok_k)
+                            tk_h = obj.fields.get(tok_k)
                             if tk_h is not None and tk_h < end_b and model_norm.startswith("claude-haiku-5-5"):
-                                raw_h = tokens[tk_h].value.replace("_", "")
-                                val_h = int(raw_h) if tokens[tk_h].kind == "NUM" and raw_h.isdigit() else num_env.get(tokens[tk_h].value)
+                                val_h = number_value(tk_h)
                                 if val_h is not None and val_h > CLAUDE_HAIKU_55_CLIFF_THRESHOLD:
                                     emit("APF007", Severity.WARNING, Category.MIGRATION, f"claude-haiku-5-5 {tok_k}={val_h:,} exceeds 100,000-token tier (5x pricing jump).", tokens[tk_h].line, "Compact context below 100,000 tokens.", col=tokens[tk_h].col)
 
             for tok_k in ("max_input_tokens", "context_window", "max_output_tokens", "max_tokens"):
-                tk_i = _find_obj_prop(tokens, i, end_b, tok_k)
+                tk_i = obj.fields.get(tok_k)
                 if tk_i is not None and tk_i < end_b:
-                    raw_num = tokens[tk_i].value.replace("_", "")
-                    val_n = int(raw_num) if tokens[tk_i].kind == "NUM" and raw_num.isdigit() else num_env.get(tokens[tk_i].value)
+                    val_n = number_value(tk_i)
                     if val_n is not None and val_n > CONTEXT_CLIFF_TOKEN_THRESHOLD:
                         emit("APF007", Severity.WARNING, Category.MIGRATION, f"{tok_k}={val_n:,} exceeds 272,000-token pricing cliff.", tokens[tk_i].line, "Compact context below 272,000 tokens.", col=tokens[tk_i].col)
 

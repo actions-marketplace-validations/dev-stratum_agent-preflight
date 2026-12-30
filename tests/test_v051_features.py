@@ -77,19 +77,20 @@ def test_stale_anthropic_beta_headers_and_fail_open_opt_out() -> None:
     py_hits, _ = scan_python_source(py_beta, "b.py", reference_date=DEC_21_2026)
     assert len(py_hits) == 2 and {item.rule_id for item in py_hits} == {"APF009"}
 
+    setting = "CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR"
     cfg_hits = scan_manifest_source(
-        json.dumps({"env": {"CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR": "1"}}),
+        json.dumps({"env": {setting: "1"}}),
         ".claude/settings.local.json",
     )
     assert {item.rule_id for item in cfg_hits} == {"APF307"}
 
     wf_hits = scan_manifest_source(
-        "name: T\non: push\nenv:\n  CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: '1'\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n",
+        f"name: T\non: push\nenv:\n  {setting}: '1'\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n",
         ".github/workflows/t.yml",
     )
     assert {item.rule_id for item in wf_hits} == {"APF307"}
 
-    sh_hits = scan_extra_language_source("export CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1\n", "run.sh")
+    sh_hits = scan_extra_language_source(f"export {setting}=1\n", "run.sh")
     assert {item.rule_id for item in sh_hits} == {"APF307"}
 
 

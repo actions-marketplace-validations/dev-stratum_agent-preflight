@@ -1,0 +1,49 @@
+name: macOS action smoke test
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Action smoke / macos-latest
+    runs-on: macos-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+
+      - name: Run composite action on clean repository paths
+        id: check
+        uses: ./
+        with:
+          paths: "src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows"
+          format: "sarif"
+          sarif-out: "smoke.sarif"
+          fail-on: "note"
+          strict-paths: "true"
+          verify-codex-schema: "true"
+          python-version: "3.12"
+
+      - name: Check action counts and SARIF output
+        shell: bash
+        env:
+          FINDINGS: ${{ steps.check.outputs.findings-count }}
+          SUPPRESSED: ${{ steps.check.outputs.suppressed-count }}
+          SCANNED: ${{ steps.check.outputs.files-scanned }}
+        run: |
+          set -euo pipefail
+          test "$FINDINGS" = 0
+          test "$SUPPRESSED" = 0
+          test "$SCANNED" -gt 0
+          python -c 'import json; assert json.load(open("smoke.sarif", encoding="utf-8"))["version"] == "2.1.0"'

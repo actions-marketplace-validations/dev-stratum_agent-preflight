@@ -18,6 +18,110 @@ class CLikeToken:
     col: int
 
 
+def request_kind(tokens: list[CLikeToken], argument: int) -> str:
+    """Identify the API receiving a first argument, without searching the whole file."""
+    if argument < 4 or tokens[argument - 1].value != "(":
+        return ""
+    receiver, dot, method = (token.value for token in tokens[argument - 4 : argument - 1])
+    if dot not in (".", "?.") or method not in ("create", "stream"):
+        return ""
+    if receiver in ("responses", "messages"):
+        return receiver
+    if receiver == "completions" and argument >= 6 and tokens[argument - 6].value == "chat":
+        return "chat"
+    return ""
+
+
+@dataclass(frozen=True)
+class ObjectLiteral:
+    """Positions of direct properties, keeping nested values in their own objects."""
+
+    end: int
+    fields: dict[str, int]
+    spread: bool
+
+
+def index_objects(tokens: list[CLikeToken], lang: str) -> dict[int, ObjectLiteral]:
+    """Index balanced objects once, including large request bodies and quoted keys."""
+    result: dict[int, ObjectLiteral] = {}
+    stack: list[int] = []
+    fields: dict[int, dict[str, int]] = {}
+    spreads: set[int] = set()
+    for i, token in enumerate(tokens):
+        value = token.value
+        if value in ("{", "[", "("):
+            stack.append(i)
+        elif stack and value in ("}", "]", ")"):
+            start = stack.pop()
+            if value == "}" and start in fields:
+                result[start] = ObjectLiteral(i, fields.pop(start), start in spreads)
+        elif stack and tokens[stack[-1]].value == "{" and tokens[i - 1].value in ("{", ","):
+            start = stack[-1]
+            if value == "...":
+                spreads.add(start)
+            elif token.kind in ("IDENT", "STR") and i + 1 < len(tokens):
+                name = token.str_value if token.kind == "STR" else value
+                if tokens[i + 1].value == ":" and i + 2 < len(tokens):
+                    fields.setdefault(start, {})[name] = i + 2
+                elif lang == "js" and token.kind == "IDENT" and tokens[i + 1].value in (",", "}"):
+                    fields.setdefault(start, {})[name] = i
+    return result
+
+
+def _initializer(tokens: list[CLikeToken], name: int) -> int:
+    """Find a simple declaration's initializer, allowing a named TypeScript type."""
+    offset = name + 1
+    if offset < len(tokens) and tokens[offset].value == ":":
+        offset += 1
+        while offset < len(tokens) and (tokens[offset].kind == "IDENT" or tokens[offset].value == "."):
+            offset += 1
+    if offset + 1 < len(tokens) and tokens[offset].value in ("=", ":="):
+        return offset + 1
+    return -1
+
+
+def index_bindings(tokens: list[CLikeToken]) -> dict[int, int]:
+    """Map identifier uses to simple initializers in their nearest lexical block.
+
+    A negative index means a declaration shadows an outer value but cannot be
+    resolved statically. An absent entry can still refer to an imported value.
+    """
+    scopes: list[dict[str, int]] = [{}]
+    bindings: dict[int, int] = {}
+    for i, token in enumerate(tokens):
+        if token.value == "{":
+            scopes.append({})
+        elif token.value == "}" and len(scopes) > 1:
+            scopes.pop()
+        elif token.kind == "IDENT":
+            if i and tokens[i - 1].value in ("const", "let", "var"):
+                scopes[-1][token.value] = _initializer(tokens, i)
+                continue
+            for scope in reversed(scopes):
+                if token.value in scope:
+                    if i + 1 < len(tokens) and tokens[i + 1].value == "=" and (not i or tokens[i - 1].value != "."):
+                        scope[token.value] = -1
+                    bindings[i] = scope[token.value]
+                    break
+    return bindings
+
+
+def request_contexts(tokens: list[CLikeToken], bindings: dict[int, int]) -> dict[int, set[str]]:
+    """Associate each object with the API calls that directly receive it."""
+    contexts: dict[int, set[str]] = {}
+    for i, token in enumerate(tokens):
+        if token.value == "{":
+            start = i
+        elif i in bindings and i + 1 < len(tokens) and tokens[i + 1].value in (",", ")"):
+            start = bindings[i]
+        else:
+            continue
+        kind = request_kind(tokens, i)
+        if kind and start >= 0 and tokens[start].value == "{":
+            contexts.setdefault(start, set()).add(kind)
+    return contexts
+
+
 _TWO_CHAR_PUNCTS: frozenset[str] = frozenset({
     ":=", "::", "=>", "->", "==", "!=", "<=", ">=", "&&", "||",
     "+=", "-=", "*=", "/=", "%=", "..", "??", "?.",
@@ -76,7 +180,9 @@ def _match_rust_raw_string(raw_src: str, pos: int) -> tuple[int, str] | None:
     return (end_idx + len(closing), raw_src[content_start:end_idx])
 
 
-def tokenize_clike(raw_src: str, lang: str = "js") -> list[CLikeToken]:
+def tokenize_clike(
+    raw_src: str, lang: str = "js", *, line_comments: list[tuple[int, int, str]] | None = None,
+) -> list[CLikeToken]:
     """Tokenize TS/TSX/JS/Go/Rust code while skipping comments and preserving spans."""
     tokens: list[CLikeToken] = []
     n = len(raw_src)
@@ -120,6 +226,8 @@ def tokenize_clike(raw_src: str, lang: str = "js") -> list[CLikeToken]:
         # Line comment //
         if ch == "/" and i + 1 < n and raw_src[i + 1] == "/":
             end_nl = raw_src.find("\n", i + 2)
+            if line_comments is not None:
+                line_comments.append((line, col - 1, raw_src[i + 2 : end_nl if end_nl >= 0 else n]))
             if end_nl == -1:
                 break
             i = end_nl + 1

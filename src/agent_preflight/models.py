@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
-TOOL_VERSION = "0.6.0"
+TOOL_VERSION = "0.7.0"
 
 
 class Severity(str, Enum):
@@ -100,6 +100,7 @@ class Finding:
     uncertainty: str = ""
     verify_command: str = ""
     evidence: str = ""
+    suppression_expired: bool = False
 
     @property
     def resolved_end_line(self) -> int:
@@ -136,6 +137,7 @@ class Finding:
             "evidence": self.evidence or self.snippet,
             "taint_hops": [hop.to_dict() for hop in self.taint_hops],
             "fingerprint": self.fingerprint,
+            "suppression_expired": self.suppression_expired,
         }
 
 
@@ -149,6 +151,9 @@ class ScanReport:
     errors: list[str] = field(default_factory=list)
     truncated_count: int = 0
     expired_suppressions: int = 0
+    baseline_suppressed_count: int = 0
+    path_filtered: dict[str, int] = field(default_factory=dict)
+    path_downgraded: dict[str, int] = field(default_factory=dict)
 
     @property
     def error_count(self) -> int:

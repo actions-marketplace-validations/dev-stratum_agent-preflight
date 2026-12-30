@@ -1,4 +1,4 @@
-"""SARIF 2.1.0 (with OWASP ASI tags), live openai/codex-security CSV/JSON exporters, and PR markdown."""
+"""SARIF 2.1.0 (with OWASP ASI tags), offline Codex Security CSV/JSON exporters, and PR markdown."""
 
 from __future__ import annotations
 
@@ -7,11 +7,15 @@ import hashlib
 import io
 import json
 import re
+from collections import Counter
 from pathlib import Path
+from typing import Iterator
 
 from agent_preflight.models import TOOL_VERSION, Finding, ScanReport, Severity
 from agent_preflight.owasp_asi import map_rule_to_asi
+from agent_preflight.reporting import markdown_cell, portable_path
 from agent_preflight.rules import RULES
+from agent_preflight.triage import diagnostic_key, limit_details, summarize_rules
 
 SARIF_VERSION = "2.1.0"
 SARIF_SCHEMA_URL = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -44,14 +48,10 @@ _ALLOWED_CODEX_STATUS: frozenset[str] = frozenset({"open", "closed", "resolved",
 _CRITICAL_CWES: frozenset[str] = frozenset({"CWE-78", "CWE-94", "CWE-89", "CWE-798", "CWE-77"})
 
 
-def _normalize_rel_path(file_label: str, repo_root: Path | None) -> str:
-    candidate = Path(file_label)
-    if repo_root is not None:
-        try:
-            return candidate.resolve().relative_to(repo_root.resolve()).as_posix()
-        except (ValueError, OSError):
-            pass
-    return file_label.replace("\\", "/")
+def _artifact_uri(path: str) -> str:
+    """Percent-encode path bytes without URL or network libraries."""
+    safe = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/"
+    return "".join(chr(b) if b in safe else f"%{b:02X}" for b in path.encode("utf-8"))
 
 
 def _sha256_hex(material: str) -> str:
@@ -64,20 +64,30 @@ def _finding_fingerprint(item: Finding, rel_path: str) -> str:
     return _sha256_hex(f"{item.rule_id}|{rel_path}|{item.snippet.strip()}")
 
 
-def _codex_anchor(item: Finding, rel_path: str) -> str:
+def _codex_anchor(item: Finding, rel_path: str, key: str) -> str:
     path_slug = re.sub(r"[^a-z0-9._/-]+", "-", rel_path.lower()).strip("-./") or "file"
-    evidence_hash = _sha256_hex(item.snippet.strip())[:12]
+    evidence_hash = key[:24]
     raw_anchor = f"{item.rule_id.lower()}/{path_slug}/{evidence_hash}"
     clean_anchor = re.sub(r"[^a-z0-9._/-]+", "-", raw_anchor).strip("-./")
     return clean_anchor or item.rule_id.lower()
 
 
-def _codex_ids(item: Finding, rel_path: str) -> tuple[str, str, str, str]:
+def _identities(report: ScanReport, root: Path | None) -> Iterator[tuple[Finding, str, str, str]]:
+    """Generate stable diagnostic identities and a distinct hash for each occurrence."""
+    seen: Counter[str] = Counter()
+    for item in report.findings:
+        path = portable_path(item.file_path, root)
+        key = diagnostic_key(item.rule_id, _finding_fingerprint(item, path), item.message)
+        seen[key] += 1
+        yield item, path, key, _sha256_hex(f"{key}|{seen[key]}")
+
+
+def _codex_ids(item: Finding, rel_path: str, key: str, occurrence: str) -> tuple[str, str, str, str]:
     rule_slug = f"agent-preflight/{item.rule_id.lower()}"
-    anchor = _codex_anchor(item, rel_path)
+    anchor = _codex_anchor(item, rel_path, key)
     fp_hex = _sha256_hex(f"{rule_slug}|{rel_path}|{anchor}")
     finding_hex = _sha256_hex(f"finding|{rule_slug}|{rel_path}|{anchor}")[:24]
-    occ_hex = _sha256_hex(f"occ|{rule_slug}|{rel_path}|{item.line}|{item.column}|{fp_hex}")[:24]
+    occ_hex = _sha256_hex(f"occ|{rule_slug}|{rel_path}|{item.line}|{item.column}|{occurrence}")[:24]
     return (f"csf_{finding_hex}", f"occ_{occ_hex}", anchor, f"codex-security/v1:sha256:{fp_hex}")
 
 
@@ -94,11 +104,11 @@ def _codex_confidence(item: Finding) -> tuple[str, str]:
     if level not in _ALLOWED_CODEX_CONFIDENCE:
         level = "medium"
     if item.taint_hops:
-        rationale = f"Verified {len(item.taint_hops)}-hop taint flow from source to sink."
+        rationale = f"Static analysis linked {len(item.taint_hops)} flow steps. Confirm runtime reachability."
     elif level == "high":
         rationale = "Deterministic AST, token, or structured-config rule match."
     else:
-        rationale = "Static heuristic match; confirm runtime reachability."
+        rationale = "Static heuristic match. Confirm runtime reachability."
     return (level, rationale)
 
 
@@ -137,16 +147,14 @@ def build_sarif_report(report: ScanReport, repo_root: Path | None = None) -> dic
         })
 
     results_out: list[dict[str, object]] = []
-    for item in report.findings:
-        rel_path = _normalize_rel_path(item.file_path, repo_root)
-        fp = _finding_fingerprint(item, rel_path)
+    for item, rel_path, _key, fp in _identities(report, repo_root):
         res_obj: dict[str, object] = {
             "ruleId": item.rule_id,
             "level": _sarif_level(item.severity),
             "message": {"text": item.message + (f" Remediation: {item.remediation}" if item.remediation else "")},
             "locations": [{
                 "physicalLocation": {
-                    "artifactLocation": {"uri": rel_path, "uriBaseId": "%SRCROOT%"},
+                    "artifactLocation": {"uri": _artifact_uri(rel_path), "uriBaseId": "%SRCROOT%"},
                     "region": {
                         "startLine": item.line,
                         "startColumn": max(1, item.column),
@@ -168,11 +176,11 @@ def build_sarif_report(report: ScanReport, repo_root: Path | None = None) -> dic
         if item.taint_hops:
             thread_locs: list[dict[str, object]] = []
             for hop in item.taint_hops:
-                hop_rel = _normalize_rel_path(hop.file_path, repo_root)
+                hop_rel = portable_path(hop.file_path, repo_root)
                 thread_locs.append({
                     "location": {
                         "physicalLocation": {
-                            "artifactLocation": {"uri": hop_rel, "uriBaseId": "%SRCROOT%"},
+                            "artifactLocation": {"uri": _artifact_uri(hop_rel), "uriBaseId": "%SRCROOT%"},
                             "region": {"startLine": max(1, hop.line), "startColumn": 1},
                         },
                         "message": {"text": f"{hop.role}: {hop.symbol}"},
@@ -198,6 +206,58 @@ def build_sarif_report(report: ScanReport, repo_root: Path | None = None) -> dic
     }
 
 
+def validate_sarif_report(doc: dict[str, object]) -> list[str]:
+    """Check the subset emitted by this tool, including location and identity invariants."""
+    runs = doc.get("runs")
+    if doc.get("version") != SARIF_VERSION or not isinstance(runs, list) or len(runs) != 1:
+        return ["Expected a SARIF 2.1.0 document with one run."]
+    run = runs[0]
+    if not isinstance(run, dict) or not isinstance(run.get("results"), list):
+        return ["Expected a run with a results list."]
+    tool = run.get("tool")
+    driver = tool.get("driver") if isinstance(tool, dict) else None
+    rules = driver.get("rules") if isinstance(driver, dict) else None
+    if not isinstance(rules, list) or not all(
+        isinstance(rule, dict) and isinstance(rule.get("id"), str) and rule["id"] for rule in rules
+    ):
+        return ["Expected a list of SARIF rules with non-empty IDs."]
+    ids = {rule["id"] for rule in rules}
+    errors: list[str] = []
+    if len(ids) != len(rules):
+        errors.append("Duplicate SARIF rule IDs.")
+    seen: set[str] = set()
+    for index, row in enumerate(run["results"]):
+        label = f"results[{index}]"
+        if not isinstance(row, dict):
+            errors.append(f"{label} must be an object.")
+            continue
+        rid = row.get("ruleId")
+        if not isinstance(rid, str) or rid not in ids or row.get("level") not in ("note", "warning", "error"):
+            errors.append(f"{label} must reference a known rule and level.")
+        message = row.get("message")
+        if not isinstance(message, dict) or not isinstance(message.get("text"), str) or not message["text"].strip():
+            errors.append(f"{label} needs a message.")
+        fingerprints = row.get("partialFingerprints")
+        fp = fingerprints.get("primaryLocationLineHash") if isinstance(fingerprints, dict) else None
+        if not isinstance(fp, str) or not fp or fp in seen:
+            errors.append(f"{label} needs a distinct primary location fingerprint.")
+        else:
+            seen.add(fp)
+        locations = row.get("locations")
+        first = locations[0] if isinstance(locations, list) and locations else None
+        loc = first.get("physicalLocation") if isinstance(first, dict) else None
+        region = loc.get("region") if isinstance(loc, dict) else None
+        artifact = loc.get("artifactLocation") if isinstance(loc, dict) else None
+        uri = artifact.get("uri") if isinstance(artifact, dict) else None
+        if not isinstance(uri, str) or not re.fullmatch(r"(?:[a-zA-Z0-9._~/-]|%[0-9A-F]{2})+", uri):
+            errors.append(f"{label} needs an encoded artifact URI.")
+        if not isinstance(region, dict) or not all(
+            type(region.get(key)) is int and region[key] > 0 for key in ("startLine", "startColumn", "endLine")
+        ) or region["startLine"] > region["endLine"]:
+            errors.append(f"{label} has an invalid region.")
+    return errors
+
+
 def sarif_to_json(sarif_doc: dict[str, object]) -> str:
     """Serialize a SARIF document with stable indentation."""
     return json.dumps(sarif_doc, indent=2, sort_keys=False) + "\n"
@@ -207,9 +267,8 @@ def build_codex_findings_json(report: ScanReport, repo_root: Path | None = None)
     """Build a JSON payload conforming to openai/codex-security findings.schema.json v1.0."""
     items: list[dict[str, object]] = []
     primary_fps: list[str] = []
-    for item in report.findings:
-        rel_path = _normalize_rel_path(item.file_path, repo_root)
-        csf_id, occ_id, anchor, primary_fp = _codex_ids(item, rel_path)
+    for item, rel_path, key, occurrence in _identities(report, repo_root):
+        csf_id, occ_id, anchor, primary_fp = _codex_ids(item, rel_path, key, occurrence)
         primary_fps.append(primary_fp)
         meta = RULES.get(item.rule_id)
         title = meta.short_description if meta is not None else item.rule_id
@@ -256,6 +315,7 @@ def validate_codex_findings_json(doc: dict[str, object]) -> list[str]:
     if not isinstance(findings_raw, list):
         errs.append("findings must be a list")
         return errs
+    seen: set[str] = set()
     for idx, entry in enumerate(findings_raw):
         if not isinstance(entry, dict):
             errs.append(f"findings[{idx}] must be an object")
@@ -266,6 +326,10 @@ def validate_codex_findings_json(doc: dict[str, object]) -> list[str]:
         oid = entry.get("occurrenceId")
         if not isinstance(oid, str) or not _OCCURRENCE_ID_RE.match(oid):
             errs.append(f"findings[{idx}].occurrenceId invalid: {oid!r}")
+        elif oid in seen:
+            errs.append(f"findings[{idx}] duplicate occurrenceId")
+        else:
+            seen.add(oid)
         rid = entry.get("ruleId")
         if not isinstance(rid, str) or not _RULE_ID_RE.match(rid):
             errs.append(f"findings[{idx}].ruleId invalid: {rid!r}")
@@ -277,10 +341,13 @@ def validate_codex_findings_json(doc: dict[str, object]) -> list[str]:
             if not isinstance(val, str) or not val.strip():
                 errs.append(f"findings[{idx}].{req_str} must be non-empty string")
         sev = entry.get("severity")
-        if not isinstance(sev, dict) or sev.get("level") not in _ALLOWED_CODEX_SEVERITY:
+        if not isinstance(sev, dict) or not isinstance(sev.get("level"), str) or sev.get("level") not in _ALLOWED_CODEX_SEVERITY:
             errs.append(f"findings[{idx}].severity.level invalid")
         conf = entry.get("confidence")
-        if not isinstance(conf, dict) or conf.get("level") not in _ALLOWED_CODEX_CONFIDENCE or not isinstance(conf.get("rationale"), str):
+        if (
+            not isinstance(conf, dict) or not isinstance(conf.get("level"), str)
+            or conf.get("level") not in _ALLOWED_CODEX_CONFIDENCE or not isinstance(conf.get("rationale"), str)
+        ):
             errs.append(f"findings[{idx}].confidence invalid")
         tax = entry.get("taxonomy")
         if not isinstance(tax, dict) or not isinstance(tax.get("category"), str) or not isinstance(tax.get("cwe"), list):
@@ -297,8 +364,8 @@ def validate_codex_findings_json(doc: dict[str, object]) -> list[str]:
                     not isinstance(loc, dict)
                     or not isinstance(loc.get("path"), str)
                     or not loc["path"].strip()
-                    or not isinstance(loc.get("startLine"), int)
-                    or not isinstance(loc.get("endLine"), int)
+                    or type(loc.get("startLine")) is not int
+                    or type(loc.get("endLine")) is not int
                     or loc["startLine"] < 1
                     or loc["endLine"] < loc["startLine"]
                 ):
@@ -311,9 +378,8 @@ def build_codex_csv(report: ScanReport, repo_root: Path | None = None) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(CODEX_CSV_HEADERS)
-    for item in report.findings:
-        rel_path = _normalize_rel_path(item.file_path, repo_root)
-        csf_id, occ_id, _anchor, _fp = _codex_ids(item, rel_path)
+    for item, rel_path, key, occurrence in _identities(report, repo_root):
+        csf_id, occ_id, _anchor, _fp = _codex_ids(item, rel_path, key, occurrence)
         meta = RULES.get(item.rule_id)
         title = meta.short_description if meta is not None else item.rule_id
         conf_level, _ = _codex_confidence(item)
@@ -341,12 +407,16 @@ def build_codex_csv(report: ScanReport, repo_root: Path | None = None) -> str:
 def validate_codex_csv(csv_text: str) -> list[str]:
     """Validate CSV text against the live openai/codex-security 13-column schema."""
     errs: list[str] = []
-    rows = list(csv.reader(io.StringIO(csv_text)))
+    try:
+        rows = list(csv.reader(io.StringIO(csv_text, newline=""), strict=True))
+    except csv.Error:
+        return ["CSV output is malformed"]
     if not rows:
         return ["CSV output is empty"]
     if tuple(rows[0]) != CODEX_CSV_HEADERS:
         errs.append(f"CSV headers mismatch: got {tuple(rows[0])!r}, expected {CODEX_CSV_HEADERS!r}")
         return errs
+    seen: set[str] = set()
     for row_idx, row in enumerate(rows[1:], start=2):
         if len(row) != len(CODEX_CSV_HEADERS):
             errs.append(f"row {row_idx} has {len(row)} columns (expected {len(CODEX_CSV_HEADERS)})")
@@ -354,6 +424,10 @@ def validate_codex_csv(csv_text: str) -> list[str]:
         occ_id, csf_id, title, summary, sev, conf, status, _close, _note, _rem, rel_p, s_line, e_line = row
         if not _OCCURRENCE_ID_RE.match(occ_id):
             errs.append(f"row {row_idx} invalid occurrence_id: {occ_id!r}")
+        elif occ_id in seen:
+            errs.append(f"row {row_idx} duplicate occurrence_id")
+        else:
+            seen.add(occ_id)
         if not _FINDING_ID_RE.match(csf_id):
             errs.append(f"row {row_idx} invalid finding_id: {csf_id!r}")
         if not title.strip() or not summary.strip() or not rel_p.strip():
@@ -387,7 +461,7 @@ def format_github_annotations(report: ScanReport, repo_root: Path | None = None)
     out_lines: list[str] = []
     for item in report.findings:
         level = "error" if item.severity == Severity.ERROR else ("warning" if item.severity == Severity.WARNING else "notice")
-        rel_path = _normalize_rel_path(item.file_path, repo_root)
+        rel_path = portable_path(item.file_path, repo_root)
         title = _escape_gha_prop(f"{item.rule_id} ({item.category.value})")
         msg = _escape_gha_data(item.message)
         out_lines.append(
@@ -397,7 +471,7 @@ def format_github_annotations(report: ScanReport, repo_root: Path | None = None)
     return ("\n".join(out_lines) + "\n") if out_lines else ""
 
 
-def format_markdown_pr(report: ScanReport, repo_root: Path | None = None) -> str:
+def format_markdown_pr(report: ScanReport, repo_root: Path | None = None, *, limit: int = 0) -> str:
     """Format a compact PR summary comment table in Markdown."""
     if not report.findings:
         return f"### agent-preflight\n\nScanned **{report.files_scanned}** file(s) — **0 findings**.\n"
@@ -412,10 +486,18 @@ def format_markdown_pr(report: ScanReport, repo_root: Path | None = None) -> str
         "| Severity | Rule | Reach | Location | Summary |",
         "| :--- | :--- | :--- | :--- | :--- |",
     ]
-    cap = 25
-    for item in report.findings[:cap]:
-        rel_path = _normalize_rel_path(item.file_path, repo_root)
-        clean_msg = item.message.replace("|", "\\|").replace("\n", " ")
+    cap = min(limit, 25) if limit > 0 else 25
+    if report.total_count > cap:
+        summary = [
+            "| Rule | Errors | Warnings | Notes | Files |",
+            "| :--- | ---: | ---: | ---: | ---: |",
+        ]
+        for row in summarize_rules(report):
+            summary.append(f"| `{row.rule_id}` | {row.errors} | {row.warnings} | {row.notes} | {row.files} |")
+        lines[4:4] = [*summary, "", "#### Selected findings", ""]
+    for item in limit_details(report, cap).findings:
+        rel_path = markdown_cell(portable_path(item.file_path, repo_root))
+        clean_msg = markdown_cell(item.message)
         lines.append(f"| `{item.severity.value}` | `{item.rule_id}` | `{item.resolved_reachability}` | `{rel_path}:{item.line}` | {clean_msg} |")
     remaining = len(report.findings) - cap
     if remaining > 0:

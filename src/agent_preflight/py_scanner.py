@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import ast
 import re
-from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
+from agent_preflight.model_settings import python_routes
 from agent_preflight.models import Category, Finding, FunctionSummary, Severity, TaintHop
 from agent_preflight.rules import (
     CLAUDE_HAIKU_55_CLIFF_THRESHOLD,
@@ -26,16 +26,15 @@ from agent_preflight.rules import (
     has_unicode_tag_smuggling,
     is_always_on_thinking_claude,
     is_anthropic_model,
+    is_anthropic_report_endpoint,
     is_prefill_disallowed_claude,
     is_rule_table_name,
     match_retired_model,
     normalize_model_key,
     resolve_retirement_status,
 )
+from agent_preflight.suppressions import check_suppression, parse_suppressions, python_comments
 
-_SUPPRESS_RE = re.compile(r"#\s*preflight:\s*ignore(?:\[([A-Z0-9,\s]+)\])?([^\r\n]*)", re.IGNORECASE)
-_OWNER_RE = re.compile(r"\bowner=([^\s]+)", re.IGNORECASE)
-_EXPIRES_RE = re.compile(r"\bexpires=(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
 _TAINT_PARAM_RE = re.compile(
     r"^(?:path|file_path|filepath|filename|url|target_url|cmd|command|query|body|payload|req|request|event|message|text|prompt|user_input|tool_args|mcp_args)$",
     re.IGNORECASE,
@@ -47,7 +46,6 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 _HIDDEN_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 _NON_LOOPBACK_HTTP_RE = re.compile(r"(?i)^http://(?!localhost\b|127\.0\.0\.1\b|\[::1\])")
-_REPORT_ENDPOINT_HINTS: tuple[str, ...] = ("organizations/usage_report", "organizations/cost_report")
 
 _SANITIZER_CALLS: frozenset[str] = frozenset({
     "shlex.quote", "shlex.split", "os.path.basename", "basename", "int", "float", "uuid.UUID", "escape", "html.escape",
@@ -65,13 +63,6 @@ _VOLATILE_CALLS: frozenset[str] = frozenset({
 })
 
 
-@dataclass(frozen=True)
-class _Suppression:
-    rule_ids: set[str] | None
-    owner: str = ""
-    expires: date | None = None
-
-
 def _dotted(node: ast.AST) -> str | None:
     if isinstance(node, ast.Name):
         return node.id
@@ -80,51 +71,6 @@ def _dotted(node: ast.AST) -> str | None:
         if base is not None:
             return f"{base}.{node.attr}"
     return None
-
-
-def _parse_suppressions(raw_lines: list[str]) -> dict[int, _Suppression]:
-    suppressed: dict[int, _Suppression] = {}
-    for idx, line_txt in enumerate(raw_lines, start=1):
-        hit = _SUPPRESS_RE.search(line_txt)
-        if not hit:
-            continue
-        raw_ids = hit.group(1)
-        tail = hit.group(2) or ""
-        ids = {part.strip().upper() for part in raw_ids.split(",") if part.strip()} if raw_ids else None
-        owner_hit = _OWNER_RE.search(tail)
-        exp_hit = _EXPIRES_RE.search(tail)
-        exp_date: date | None = None
-        if exp_hit:
-            try:
-                exp_date = date.fromisoformat(exp_hit.group(1))
-            except ValueError:
-                exp_date = None
-        suppressed[idx] = _Suppression(
-            rule_ids=ids,
-            owner=owner_hit.group(1) if owner_hit else "",
-            expires=exp_date,
-        )
-    return suppressed
-
-
-def _check_suppression(
-    suppressed: dict[int, _Suppression],
-    line_no: int,
-    rule_id: str,
-    today: date,
-) -> tuple[bool, str]:
-    """Return (is_actively_suppressed, expired_note)."""
-    for cand in (line_no, line_no - 1):
-        entry = suppressed.get(cand)
-        if entry is None:
-            continue
-        if entry.rule_ids is not None and rule_id not in entry.rule_ids:
-            continue
-        if entry.expires is not None and today > entry.expires:
-            owner_txt = f" (owner={entry.owner})" if entry.owner else ""
-            return (False, f" [EXPIRED suppression on {entry.expires.isoformat()}{owner_txt}]")
-        return (True, "")
-    return (False, "")
 
 
 def _dict_str_key_map(dict_node: ast.Dict) -> dict[str, ast.AST]:
@@ -222,7 +168,7 @@ def scan_python_source(
     """Scan Python source code and return (findings, suppressed_count)."""
     today = reference_date if reference_date is not None else datetime.now(timezone.utc).date()
     raw_lines = raw_src.splitlines()
-    suppressed_map = _parse_suppressions(raw_lines)
+    suppressed_map = parse_suppressions(raw_lines, python_comments(raw_src))
     findings: list[Finding] = []
     suppressed_count = 0
 
@@ -241,7 +187,7 @@ def scan_python_source(
         uncertainty: str = "",
     ) -> None:
         nonlocal suppressed_count
-        is_sup, exp_note = _check_suppression(suppressed_map, line_no, rule_id, today)
+        is_sup, exp_note = check_suppression(suppressed_map, line_no, rule_id, today)
         if is_sup:
             suppressed_count += 1
             return
@@ -265,6 +211,7 @@ def scan_python_source(
             uncertainty=uncertainty,
             verify_command=f"python -m agent_preflight --only-rules {rule_id} .",
             evidence=snippet,
+            suppression_expired=bool(exp_note),
         ))
 
     try:
@@ -345,12 +292,19 @@ def scan_python_source(
                 elif isinstance(node.value, ast.Dict):
                     global_dicts[tname] = _dict_str_key_map(node.value)
 
-    def check_model_id(raw_model: str, line_no: int) -> None:
+    checked_models: set[ast.AST] = set()
+
+    def check_model_id(raw_model: str, expression: ast.AST, line_no: int) -> None:
+        # Literal dictionaries are visited once directly and again through **kwargs.
+        if expression in checked_models:
+            return
+        checked_models.add(expression)
+        line_no = getattr(expression, "lineno", line_no)
         hit = match_retired_model(raw_model, extra_retirements=extra_retirements, reference_date=today)
         if hit is not None:
             _key, sunset_iso, status, repl_note, sev, delta_days = hit
             timing = f"shut down on {sunset_iso}" if status == "shutdown" else f"retires in {delta_days}d ({sunset_iso})"
-            emit("APF001", sev, Category.MIGRATION, f"Model '{raw_model}' {timing}; migrate to {repl_note}.", line_no, f"Replace '{raw_model}' with a supported model such as {repl_note.split(' (', 1)[0]}.")
+            emit("APF001", sev, Category.MIGRATION, f"Model '{raw_model}' {timing}; migrate to {repl_note}.", line_no, f"Replace '{raw_model}' with a supported model such as {repl_note.split(' (', 1)[0]}.", col=getattr(expression, "col_offset", 0) + 1)
 
     def check_call(
         call_node: ast.Call,
@@ -377,7 +331,7 @@ def scan_python_source(
         if "model" in merged_vals:
             model_val = _resolve_str(merged_vals["model"], local_str)
             if model_val is not None:
-                check_model_id(model_val, call_node.lineno)
+                check_model_id(model_val, merged_vals["model"], call_node.lineno)
         model_norm = normalize_model_key(model_val) if model_val else ""
 
         is_chat_completions = name.endswith("chat.completions.create")
@@ -621,7 +575,7 @@ def scan_python_source(
                     emit("APF306", Severity.WARNING, Category.SECURITY, f"Deprecated MCP RPC '{sval.strip()}': {mcp_msg}", lno, mcp_msg, cwe="CWE-345")
                 if sval.strip().lower() == "thinking_delta" and ("claude-opus-5-6" in raw_low or "claude-sonnet-5-6" in raw_low):
                     emit("APF009", Severity.NOTE, Category.MIGRATION, "Thinking summaries no longer stream on Claude Opus 5.6 / Sonnet 5.6 (empty thinking_delta keepalives arrive ~1/sec; full summary arrives at block end).", lno, "Reset idle timeouts on any event and opt into beta display='titles' for live progress.")
-                if any(ep_tok in sval.lower() for ep_tok in _REPORT_ENDPOINT_HINTS) and (has_anthropic_import or "api.anthropic.com" in raw_low or "anthropic" in raw_low):
+                if is_anthropic_report_endpoint(sval, provider_context=has_anthropic_import or "anthropic" in raw_low):
                     emit("APF009", Severity.NOTE, Category.MIGRATION, "Claude Enterprise usage/cost reports can return null for model, product, and context_window (since Nov 1, 2026 UTC).", lno, "Handle null values safely and refresh saved Nov/Dec 2026 report rows.")
                 if sval.strip().lower() == "x-api-key" and (has_anthropic_import or "api.anthropic.com" in raw_low or "claude-" in raw_low):
                     emit("APF009", Severity.NOTE, Category.MIGRATION, "Anthropic API 2026-10-21 SDK majors send Authorization: Bearer instead of X-Api-Key.", lno, "Confirm compatibility with Authorization: Bearer when upgrading to SDK 2.0 / 2026-10-21.")
@@ -638,7 +592,11 @@ def scan_python_source(
         if isinstance(node, ast.Dict) and id(node) not in rule_table_dicts:
             for k_node, v_node in zip(node.keys, node.values):
                 if isinstance(k_node, ast.Constant) and k_node.value == "model" and isinstance(v_node, ast.Constant) and isinstance(v_node.value, str):
-                    check_model_id(v_node.value, getattr(v_node, "lineno", 1))
+                    check_model_id(v_node.value, v_node, 1)
+
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and "model" in node.target.id.lower():
+            if not is_rule_table_name(node.target.id) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                check_model_id(node.value.value, node.value, node.lineno)
 
     for node in tree.body:
         if isinstance(node, ast.Assign):
@@ -646,12 +604,12 @@ def scan_python_source(
                 continue
             for target in node.targets:
                 if isinstance(target, ast.Name) and "model" in target.id.lower() and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                    check_model_id(node.value.value, node.lineno)
-            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                for ep, (ep_date, ep_msg) in RETIRED_API_ENDPOINTS.items():
-                    if ep in node.value.value:
-                        status, sev, _days = resolve_retirement_status(ep_date, today)
-                        emit("APF001", sev, Category.MIGRATION, f"Endpoint '{ep}' {status} ({ep_date}): {ep_msg}", node.lineno, ep_msg)
+                    check_model_id(node.value.value, node.value, node.lineno)
+
+    for ep, line in python_routes(tree):
+        ep_date, ep_msg = RETIRED_API_ENDPOINTS[ep]
+        status, sev, _days = resolve_retirement_status(ep_date, today)
+        emit("APF001", sev, Category.MIGRATION, f"Endpoint '{ep}' {status} ({ep_date}): {ep_msg}", line, ep_msg)
 
     if has_oauth_context and not has_issuer_check:
         emit("APF306", Severity.WARNING, Category.SECURITY, "MCP OAuth code-exchange flow lacks RFC 9207 'iss' issuer validation (MCP 2026-07-28).", 1, "Verify the callback 'iss' parameter matches your expected authorization server issuer before redeeming the code.", cwe="CWE-345", conf="medium")
@@ -766,7 +724,7 @@ def scan_python_source(
                                 elif isinstance(stmt.value.value, int) and not isinstance(stmt.value.value, bool):
                                     local_num[tgt.id] = stmt.value.value
                                 if "model" in tgt.id.lower() and isinstance(stmt.value.value, str):
-                                    check_model_id(stmt.value.value, stmt.lineno)
+                                    check_model_id(stmt.value.value, stmt.value, stmt.lineno)
                     elif isinstance(stmt.value, ast.Name) and stmt.value.id in local_str:
                         for tgt in stmt.targets:
                             if isinstance(tgt, ast.Name):
@@ -776,11 +734,6 @@ def scan_python_source(
                         for tgt in stmt.targets:
                             if isinstance(tgt, ast.Name):
                                 local_dicts[tgt.id] = mapped_dict
-                    if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
-                        for ep, (ep_date, ep_msg) in RETIRED_API_ENDPOINTS.items():
-                            if ep in stmt.value.value:
-                                status, sev, _days = resolve_retirement_status(ep_date, today)
-                                emit("APF001", sev, Category.MIGRATION, f"Endpoint '{ep}' {status} ({ep_date}): {ep_msg}", stmt.lineno, ep_msg)
                     for sub in ast.walk(stmt.value):
                         if isinstance(sub, ast.Call):
                             check_call(sub, local_str, local_num, local_dicts)

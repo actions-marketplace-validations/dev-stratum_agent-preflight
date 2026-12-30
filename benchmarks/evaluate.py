@@ -12,11 +12,8 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from agent_preflight.extra_lang_scanner import is_extra_lang_target, scan_extra_language_source  # noqa: E402
-from agent_preflight.import_graph import ProjectSymbolGraph  # noqa: E402
-from agent_preflight.manifest_scanner import is_manifest_target, scan_manifest_source  # noqa: E402
-from agent_preflight.polyglot_scanner import scan_clike_source  # noqa: E402
-from agent_preflight.py_scanner import scan_python_source  # noqa: E402
+from agent_preflight.models import Finding
+from agent_preflight.scan import scan_files
 
 REF_DATE = date(2026, 12, 21)
 
@@ -41,6 +38,8 @@ EXPECTED_VULNERABLE_RULES: dict[str, set[str]] = {
     "poisoned_SKILL.md": {"APF305"},
     "unsafe_workflow.yml": {"APF304"},
     ".claude/settings.local.json": {"APF307"},
+    ".claude/settings.json": {"APF001"},
+    ".codex/config.toml": {"APF001"},
     "comment_poisoned_SKILL.md": {"APF305", "APF307"},
     "deploy_agent.sh": {"APF301", "APF307", "APF308"},
     "Dockerfile": {"APF302", "APF308"},
@@ -49,45 +48,21 @@ EXPECTED_VULNERABLE_RULES: dict[str, set[str]] = {
 }
 
 
-def _scan_dir(folder: Path) -> tuple[dict[str, set[str]], dict[str, list[object]]]:
-    files = sorted(item for item in folder.rglob("*") if item.is_file())
-    graph = ProjectSymbolGraph.build(files, root_dir=folder)
-    rule_map: dict[str, set[str]] = {}
-    finding_map: dict[str, list[object]] = {}
-    for target in files:
-        rel_key = target.relative_to(folder).as_posix()
-        raw_src = target.read_text(encoding="utf-8")
-        str_vars, num_vars, callee_sums = graph.resolve_for_file(target)
-        ext = target.suffix.lower()
-        if ext == ".py":
-            found, _ = scan_python_source(
-                raw_src, target.as_posix(), initial_str_vars=str_vars,
-                initial_num_vars=num_vars, callee_summaries=callee_sums, reference_date=REF_DATE,
-            )
-        elif ext in (".ts", ".tsx", ".js", ".mjs", ".cjs"):
-            found, _ = scan_clike_source(
-                raw_src, target.as_posix(), lang="js", initial_str_vars=str_vars,
-                initial_num_vars=num_vars, callee_summaries=callee_sums, reference_date=REF_DATE,
-            )
-        elif ext == ".go":
-            found, _ = scan_clike_source(
-                raw_src, target.as_posix(), lang="go", initial_str_vars=str_vars,
-                initial_num_vars=num_vars, callee_summaries=callee_sums, reference_date=REF_DATE,
-            )
-        elif ext == ".rs":
-            found, _ = scan_clike_source(
-                raw_src, target.as_posix(), lang="rs", initial_str_vars=str_vars,
-                initial_num_vars=num_vars, callee_summaries=callee_sums, reference_date=REF_DATE,
-            )
-        elif is_extra_lang_target(target):
-            found = scan_extra_language_source(raw_src, target.as_posix(), reference_date=REF_DATE)
-        elif is_manifest_target(target):
-            found = scan_manifest_source(raw_src, target.as_posix())
-        else:
-            found = []
-        rule_map[rel_key] = {item.rule_id for item in found}
-        finding_map[rel_key] = list(found)
-    return (rule_map, finding_map)
+def _scan_dir(folder: Path) -> tuple[dict[str, set[str]], dict[str, list[Finding]]]:
+    """Use the CLI dispatch with path filtering disabled and the corpus date fixed."""
+    files = sorted(
+        item for item in folder.rglob("*")
+        if item.is_file() and not item.is_symlink() and "__pycache__" not in item.parts
+    )
+    report = scan_files(files, folder, {}, strict_paths=True, reference_date=REF_DATE)
+    if report.errors:
+        raise ValueError(" ".join(report.errors))
+    rule_map: dict[str, set[str]] = {item.relative_to(folder).as_posix(): set() for item in files}
+    finding_map: dict[str, list[Finding]] = {key: [] for key in rule_map}
+    for finding in report.findings:
+        rule_map[finding.file_path].add(finding.rule_id)
+        finding_map[finding.file_path].append(finding)
+    return rule_map, finding_map
 
 
 def evaluate(strict: bool = False) -> tuple[int, int, int, float, float, float]:
@@ -104,6 +79,10 @@ def evaluate(strict: bool = False) -> tuple[int, int, int, float, float, float]:
     fp = 0
     details: list[str] = []
 
+    if set(vuln_rules) != set(EXPECTED_VULNERABLE_RULES):
+        raise ValueError("Benchmark fixture names differ from the expected rule map.")
+    if len(clean_rules) != 22:
+        raise ValueError("Expected 22 clean fixtures.")
     for rel_key, expected in EXPECTED_VULNERABLE_RULES.items():
         actual = vuln_rules.get(rel_key, set())
         missing = sorted(expected - actual)
@@ -117,7 +96,7 @@ def evaluate(strict: bool = False) -> tuple[int, int, int, float, float, float]:
             details.append(f"EXTRA {rel_key}: {extra}")
 
     has_py_cross = any(
-        any("cross_file_sink.py" in hop.file_path for hop in getattr(item, "taint_hops", ()))
+        any("cross_file_sink.py" in hop.file_path for hop in item.taint_hops)
         for item in vuln_findings.get("cross_file_source.py", [])
     )
     if not has_py_cross:
@@ -125,7 +104,7 @@ def evaluate(strict: bool = False) -> tuple[int, int, int, float, float, float]:
         fn += 1
 
     has_ts_cross = any(
-        any("ts_cross_sink.ts" in hop.file_path for hop in getattr(item, "taint_hops", ()))
+        any("ts_cross_sink.ts" in hop.file_path for hop in item.taint_hops)
         for item in vuln_findings.get("ts_cross_source.ts", [])
     )
     if not has_ts_cross:

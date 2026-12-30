@@ -15,7 +15,7 @@ inputs:
     required: false
     default: "."
   format:
-    description: "Output format (scan: text/json/sarif/github/codex-csv/codex-json/markdown-pr/html; posture: markdown/json; inventory: markdown/json/cyclonedx)."
+    description: "Output format (scan: text/summary/json/sarif/github/codex-csv/codex-json/markdown-pr/html; posture: markdown/json; inventory: markdown/json/cyclonedx)."
     required: false
     default: "github"
   fail-on:
@@ -51,7 +51,27 @@ inputs:
     required: false
     default: ""
   max-findings:
-    description: "Optional cap on emitted findings (0 = unlimited)."
+    description: "Limit stdout detail rows. Gate totals and sidecar files stay complete (0 = unlimited)."
+    required: false
+    default: "0"
+  reference-date:
+    description: "UTC policy date for scan, posture and inventory (YYYY-MM-DD, defaults to today)."
+    required: false
+    default: ""
+  strict-paths:
+    description: "Apply production rule severities in test and example paths for scan and posture."
+    required: false
+    default: "false"
+  production-only:
+    description: "Limit inventory to production paths using the built-in test and example path policy."
+    required: false
+    default: "false"
+  fail-within:
+    description: "Fail inventory for overdue retirements or ones due in the next N days, inclusive."
+    required: false
+    default: ""
+  fail-below:
+    description: "Fail posture when the score falls below this value (0-100)."
     required: false
     default: "0"
   diff-ref:
@@ -71,13 +91,13 @@ inputs:
     required: false
     default: "3.12"
   verify-codex-schema:
-    description: "Validate exported codex-csv/codex-json against the live Codex Security schema."
+    description: "Validate exported codex-csv/codex-json against the bundled Codex Security checks offline."
     required: false
     default: "false"
 
 outputs:
   findings-count:
-    description: "Total findings emitted after baseline and diff filtering."
+    description: "Total scan findings after filtering, before any stdout limit."
     value: ${{ steps.scan.outputs.findings_count }}
   error-count:
     description: "Number of error-severity findings."
@@ -85,6 +105,12 @@ outputs:
   warning-count:
     description: "Number of warning-severity findings."
     value: ${{ steps.scan.outputs.warning_count }}
+  note-count:
+    description: "Number of note-severity findings."
+    value: ${{ steps.scan.outputs.note_count }}
+  suppressed-count:
+    description: "Number of inline and baseline suppressions."
+    value: ${{ steps.scan.outputs.suppressed_count }}
   files-scanned:
     description: "Number of files scanned."
     value: ${{ steps.scan.outputs.files_scanned }}
@@ -120,6 +146,11 @@ runs:
         APF_DISABLE: ${{ inputs.disable }}
         APF_ONLY_RULES: ${{ inputs.only-rules }}
         APF_MAX_FINDINGS: ${{ inputs.max-findings }}
+        APF_REFERENCE_DATE: ${{ inputs.reference-date }}
+        APF_STRICT_PATHS: ${{ inputs.strict-paths }}
+        APF_PRODUCTION_ONLY: ${{ inputs.production-only }}
+        APF_FAIL_WITHIN: ${{ inputs.fail-within }}
+        APF_FAIL_BELOW: ${{ inputs.fail-below }}
         APF_DIFF_REF: ${{ inputs.diff-ref }}
         APF_VERIFY_DENY_DIFF: ${{ inputs.verify-deny-diff }}
         APF_NO_CONFIG: ${{ inputs.no-config }}
@@ -133,7 +164,7 @@ runs:
         fi
         export PYTHONPATH="${APF_ACTION_PATH}/src${PYTHONPATH:+${SEP}${PYTHONPATH}}"
 
-        IFS=' ' read -r -a TARGET_PATHS <<< "${APF_PATHS}"
+        IFS=' ' read -r -a TARGET_PATHS <<< "${APF_PATHS:-.}"
         CMD="${APF_COMMAND:-scan}"
 
         if [[ "${CMD}" == "doctor" ]]; then
@@ -142,8 +173,23 @@ runs:
         fi
 
         if [[ "${CMD}" == "verify-lock" ]]; then
-          python -m agent_preflight verify-lock "${TARGET_PATHS[@]}"
+          ARGS=("verify-lock")
+          if [[ "${APF_FORMAT}" == "json" ]]; then
+            ARGS+=("--format" "json")
+          fi
+          python -m agent_preflight "${ARGS[@]}" -- "${TARGET_PATHS[@]}"
           exit $?
+        fi
+
+        COMMON=("--reference-date" "${APF_REFERENCE_DATE}")
+        if [[ "${CMD}" != "inventory" && "${APF_STRICT_PATHS}" == "true" ]]; then
+          COMMON+=("--strict-paths")
+        fi
+        if [[ -n "${APF_EXCLUDE}" ]]; then
+          COMMON+=("--exclude" "${APF_EXCLUDE}")
+        fi
+        if [[ "${APF_NO_CONFIG}" == "true" ]]; then
+          COMMON+=("--no-config")
         fi
 
         if [[ "${CMD}" == "posture" || "${CMD}" == "inventory" ]]; then
@@ -152,14 +198,22 @@ runs:
             SUB_FMT="markdown"
           fi
           ARGS=("${CMD}" "--format" "${SUB_FMT}")
-          if [[ -n "${APF_EXCLUDE}" ]]; then
-            ARGS+=("--exclude" "${APF_EXCLUDE}")
+          if [[ "${CMD}" == "posture" ]]; then
+            ARGS+=("--fail-below" "${APF_FAIL_BELOW}")
+          else
+            if [[ "${APF_PRODUCTION_ONLY}" == "true" ]]; then
+              ARGS+=("--production-only")
+            fi
+            if [[ -n "${APF_FAIL_WITHIN}" ]]; then
+              ARGS+=("--fail-within" "${APF_FAIL_WITHIN}")
+            fi
           fi
-          if [[ "${APF_NO_CONFIG}" == "true" ]]; then
-            ARGS+=("--no-config")
-          fi
-          python -m agent_preflight "${ARGS[@]}" "${TARGET_PATHS[@]}"
+          python -m agent_preflight "${ARGS[@]}" "${COMMON[@]}" -- "${TARGET_PATHS[@]}"
           exit $?
+        fi
+        if [[ "${CMD}" != "scan" ]]; then
+          echo "Unknown agent-preflight command." >&2
+          exit 2
         fi
 
         ARGS=(
@@ -181,9 +235,6 @@ runs:
         if [[ -n "${APF_BASELINE}" ]]; then
           ARGS+=("--baseline" "${APF_BASELINE}")
         fi
-        if [[ -n "${APF_EXCLUDE}" ]]; then
-          ARGS+=("--exclude" "${APF_EXCLUDE}")
-        fi
         if [[ -n "${APF_DISABLE}" ]]; then
           ARGS+=("--disable" "${APF_DISABLE}")
         fi
@@ -199,11 +250,8 @@ runs:
         if [[ -n "${APF_VERIFY_DENY_DIFF}" ]]; then
           ARGS+=("--verify-deny-diff" "${APF_VERIFY_DENY_DIFF}")
         fi
-        if [[ "${APF_NO_CONFIG}" == "true" ]]; then
-          ARGS+=("--no-config")
-        fi
         if [[ "${APF_VERIFY_CODEX}" == "true" ]]; then
           ARGS+=("--verify-codex-schema")
         fi
 
-        python -m agent_preflight "${ARGS[@]}" "${TARGET_PATHS[@]}"
+        python -m agent_preflight "${ARGS[@]}" "${COMMON[@]}" -- "${TARGET_PATHS[@]}"

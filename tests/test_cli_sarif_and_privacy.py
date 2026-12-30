@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 from agent_preflight.cli import _find_project_config, _parse_unified_diff_hunks, main
 
@@ -26,7 +30,9 @@ BANNED_PATHS = (
 )
 
 
-def test_dogfood_repo_zero_findings_and_zero_network_or_third_party_imports() -> None:
+def test_dogfood_repo_zero_findings_and_zero_network_or_third_party_imports(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     py_typed = REPO_ROOT / "src" / "agent_preflight" / "py.typed"
     assert py_typed.read_bytes() == b"\n"
 
@@ -35,19 +41,22 @@ def test_dogfood_repo_zero_findings_and_zero_network_or_third_party_imports() ->
         raw_src = py_file.read_text(encoding="utf-8")
         assert "StrEnum" not in raw_src, f"Python 3.11+ StrEnum found in {py_file.name}"
         assert "datetime.UTC" not in raw_src, f"Python 3.11+ datetime.UTC found in {py_file.name}"
-        tree = ast.parse(raw_src)
+        tree = ast.parse(raw_src, feature_version=(3, 10))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top = alias.name.split(".", 1)[0]
+                    assert top in sys.stdlib_module_names or top == "agent_preflight"
                     assert top not in BANNED_NETWORK_AND_311_IMPORTS, f"Banned import {top} in {py_file.name}"
             elif isinstance(node, ast.ImportFrom) and node.module:
                 top = node.module.split(".", 1)[0]
+                assert top in sys.stdlib_module_names or top == "agent_preflight"
+                assert node.module != "typing" or all(alias.name != "Self" for alias in node.names)
                 assert top not in BANNED_NETWORK_AND_311_IMPORTS, f"Banned import {top} in {py_file.name}"
 
     rc = main([
         "--fail-on", "note",
-        "--format", "text",
+        "--format", "json", "--strict-paths", "--no-config",
         str(REPO_ROOT / "src"),
         str(REPO_ROOT / "integrations"),
         str(REPO_ROOT / "sdks"),
@@ -58,6 +67,10 @@ def test_dogfood_repo_zero_findings_and_zero_network_or_third_party_imports() ->
         str(REPO_ROOT / ".github" / "workflows"),
     ])
     assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["files_scanned"] > 0
+    assert report["total_count"] == report["suppressed_count"] == report["expired_suppressions"] == 0
+    assert not report["path_filtered"] and not report["path_downgraded"]
 
 
 def test_repository_zero_pii_and_zero_machine_path_leaks() -> None:

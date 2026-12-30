@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from pathlib import Path
 
+from agent_preflight.model_settings import check_configured_models
 from agent_preflight.models import Category, Finding, Severity
 from agent_preflight.rules import has_unicode_tag_smuggling
 from agent_preflight.structured_data import parse_toml, parse_yaml_lite
@@ -163,7 +165,9 @@ def _collect_deny_read_values(node: object) -> list[str]:
     return found
 
 
-def _scan_claude_settings(raw_src: str, file_label: str) -> list[Finding]:
+def _scan_claude_settings(
+    raw_src: str, file_label: str, extra_retirements: dict[str, tuple[str, str, str]] | None, reference_date: date | None,
+) -> list[Finding]:
     out = _scan_secrets_in_text(raw_src, file_label)
     try:
         parsed = json.loads(raw_src)
@@ -172,6 +176,7 @@ def _scan_claude_settings(raw_src: str, file_label: str) -> list[Finding]:
     if not isinstance(parsed, dict):
         return out
     raw_lines = raw_src.splitlines()
+    out.extend(check_configured_models(parsed, raw_lines, file_label, extra_retirements, reference_date))
     env_map = parsed.get("env")
     if isinstance(env_map, dict):
         opt_out = env_map.get("CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR")
@@ -189,6 +194,21 @@ def _scan_claude_settings(raw_src: str, file_label: str) -> list[Finding]:
                 confidence="high",
                 reachability="config",
             ))
+    sandbox_obj = parsed.get("sandbox")
+    if isinstance(sandbox_obj, dict) and sandbox_obj.get("enabled") is False:
+        out.append(Finding(
+            rule_id="APF307",
+            severity=Severity.ERROR,
+            category=Category.SECURITY,
+            message="Claude Code settings explicitly set sandbox.enabled = false.",
+            file_path=file_label,
+            line=_line_of_substr(raw_lines, '"sandbox"', 1),
+            snippet='"sandbox": {"enabled": false}',
+            remediation="Keep sandbox.enabled set to true in shared repository settings.",
+            cwe_id="CWE-250",
+            confidence="high",
+            reachability="config",
+        ))
     perms = parsed.get("permissions")
     if not isinstance(perms, dict):
         return out
@@ -291,20 +311,21 @@ def _scan_mcp_server_entry(
                     confidence="high",
                     reachability="config",
                 ))
-            elif pkg_candidate.lower().startswith("@modelcontextprotocol/sdk@"):
-                ver_part = pkg_candidate.rsplit("@", 1)[1]
-                is_vuln, is_range = check_vulnerable_mcp_ts_sdk(ver_part)
-                if is_vuln:
+            elif "==" in pkg_candidate or (pkg_candidate.count("@") >= 1 and not pkg_candidate.startswith("@") or pkg_candidate.count("@") >= 2):
+                pkg_name, ver_part = pkg_candidate.split("==", 1) if "==" in pkg_candidate else pkg_candidate.rsplit("@", 1)
+                adv_hit = check_mcp_package_advisories(pkg_name, ver_part)
+                if adv_hit is not None:
+                    cve_id, detail, remediation, cwe_id, is_range = adv_hit
                     out.append(Finding(
                         rule_id="APF306",
                         severity=Severity.WARNING if is_range else Severity.ERROR,
                         category=Category.SECURITY,
-                        message=f"CVE-2026-160880 (CVSS 8.7): MCP server '{srv_name}' uses vulnerable @modelcontextprotocol/sdk@{ver_part} (unbounded Streamable HTTP POST/batch DoS).",
+                        message=f"{cve_id} ({detail}): MCP server '{srv_name}' uses vulnerable {pkg_name}@{ver_part}.",
                         file_path=file_label,
                         line=_line_of_substr(raw_lines, pkg_candidate, base_line),
                         snippet=pkg_candidate[:120],
-                        remediation="Upgrade @modelcontextprotocol/sdk to >=1.30.1 (1.x) or >=2.1.0 (2.x).",
-                        cwe_id="CWE-770",
+                        remediation=remediation,
+                        cwe_id=cwe_id,
                         confidence="high",
                         reachability="config",
                     ))
@@ -481,21 +502,93 @@ def _scan_mcp_server_entry(
     return out
 
 
-def check_vulnerable_mcp_ts_sdk(raw_spec: str) -> tuple[bool, bool]:
-    """Return (is_vulnerable, is_caret_or_tilde_range) for CVE-2026-160880."""
+MCP_PACKAGE_ADVISORIES: dict[str, tuple[str, str, tuple[tuple[tuple[int, int, int], tuple[int, int, int]], ...], str, str]] = {
+    "@modelcontextprotocol/sdk": (
+        "CVE-2026-160880",
+        "CVSS 8.7 unbounded Streamable HTTP POST/batch DoS",
+        (((1, 10, 0), (1, 30, 1)), ((2, 0, 0), (2, 1, 0))),
+        "Upgrade @modelcontextprotocol/sdk to >=1.30.1 (1.x) or >=2.1.0 (2.x).",
+        "CWE-770",
+    ),
+    "@gongrzhe/server-gmail-autoauth-mcp": (
+        "CVE-2026-161558",
+        "CVSS 8.7 path traversal in download_attachment",
+        (((1, 1, 10), (1, 1, 12)),),
+        "Upgrade past 1.1.11 (>=1.1.12) to sanitize attachment filenames.",
+        "CWE-22",
+    ),
+    "gmail-mcp-server": (
+        "CVE-2026-161558",
+        "CVSS 8.7 path traversal in download_attachment",
+        (((1, 1, 10), (1, 1, 12)),),
+        "Upgrade past 1.1.11 (>=1.1.12) to sanitize attachment filenames.",
+        "CWE-22",
+    ),
+    "godot-mcp": (
+        "CVE-2026-161559",
+        "CVSS 7.3 unsafe reflection RCE in instantiate_class()",
+        (((0, 0, 0), (0, 1, 2)),),
+        "Upgrade godot-mcp past 0.1.1 or restrict instantiate_class() allowlists.",
+        "CWE-470",
+    ),
+    "@coding-solo/godot-mcp": (
+        "CVE-2026-161559",
+        "CVSS 7.3 unsafe reflection RCE in instantiate_class()",
+        (((0, 0, 0), (0, 1, 2)),),
+        "Upgrade @coding-solo/godot-mcp past 0.1.1 or restrict instantiate_class() allowlists.",
+        "CWE-470",
+    ),
+    "awslabs.aws-api-mcp-server": (
+        "CVE-2026-125271",
+        "AWS 2026-176 denyList/elicitList policy bypass",
+        (((0, 2, 13), (1, 5, 1)),),
+        "Upgrade awslabs.aws-api-mcp-server to >=1.5.1.",
+        "CWE-863",
+    ),
+    "@pulumi/mcp-server": (
+        "CVE-2026-82515",
+        "Missing authentication in @pulumi/mcp-server (Dec 29, 2026)",
+        (((0, 1, 6), (0, 3, 0)),),
+        "Upgrade @pulumi/mcp-server to >=0.3.0.",
+        "CWE-306",
+    ),
+    "openclaw": (
+        "CVE-2026-161555",
+        "OpenShellFsBridge host .git/hooks access bypass (Dec 29, 2026)",
+        (((0, 0, 0), (2026, 12, 24)),),
+        "Upgrade openclaw past 2026.12.23.",
+        "CWE-284",
+    ),
+}
+
+
+def check_mcp_package_advisories(pkg_name: str, raw_spec: str) -> tuple[str, str, str, str, bool] | None:
+    """Return (cve_id, detail, remediation, cwe_id, is_range) when pkg_name@raw_spec is affected."""
+    adv = MCP_PACKAGE_ADVISORIES.get(pkg_name.strip().lower())
+    if adv is None:
+        return None
     hit = _MCP_SEMVER_RE.match(raw_spec.strip())
     if hit is None:
-        return (False, False)
+        return None
     prefix = hit.group(1) or ""
     ver = (int(hit.group(2)), int(hit.group(3)), int(hit.group(4)))
     is_range = ("^" in prefix) or ("~" in prefix)
-    vuln_v1 = (1, 10, 0) <= ver < (1, 30, 1)
-    vuln_v2 = (2, 0, 0) <= ver < (2, 1, 0)
-    return (vuln_v1 or vuln_v2, is_range)
+    cve_id, detail, ranges, remediation, cwe_id = adv
+    if any(low <= ver < high for low, high in ranges):
+        return (cve_id, detail, remediation, cwe_id, is_range)
+    return None
+
+
+def check_vulnerable_mcp_ts_sdk(raw_spec: str) -> tuple[bool, bool]:
+    """Return (is_vulnerable, is_caret_or_tilde_range) for CVE-2026-160880."""
+    hit = check_mcp_package_advisories("@modelcontextprotocol/sdk", raw_spec)
+    if hit is None:
+        return (False, False)
+    return (True, hit[4])
 
 
 def scan_mcp_dependency_manifest(raw_src: str, file_label: str) -> list[Finding]:
-    """Check package.json dependencies for CVE-2026-160880 without widening lockfile scope."""
+    """Check package.json dependencies against offline MCP_PACKAGE_ADVISORIES."""
     out: list[Finding] = []
     try:
         parsed = json.loads(raw_src)
@@ -508,23 +601,25 @@ def scan_mcp_dependency_manifest(raw_src: str, file_label: str) -> list[Finding]
         sec_obj = parsed.get(section_key)
         if not isinstance(sec_obj, dict):
             continue
-        spec_val = sec_obj.get("@modelcontextprotocol/sdk")
-        if not isinstance(spec_val, str):
-            continue
-        is_vuln, is_range = check_vulnerable_mcp_ts_sdk(spec_val)
-        if is_vuln:
+        for pkg_key, spec_val in sec_obj.items():
+            if not isinstance(spec_val, str):
+                continue
+            hit = check_mcp_package_advisories(str(pkg_key), spec_val)
+            if hit is None:
+                continue
+            cve_id, detail, remediation, cwe_id, is_range = hit
             sev = Severity.WARNING if is_range else Severity.ERROR
             qual = "allows vulnerable build" if is_range else "pins vulnerable build"
             out.append(Finding(
                 rule_id="APF306",
                 severity=sev,
                 category=Category.SECURITY,
-                message=f"CVE-2026-160880 (CVSS 8.7): @modelcontextprotocol/sdk {spec_val!r} in {section_key} {qual} (unbounded Streamable HTTP POST/batch DoS).",
+                message=f"{cve_id} ({detail}): {pkg_key} {spec_val!r} in {section_key} {qual}.",
                 file_path=file_label,
-                line=_line_of_substr(raw_lines, "@modelcontextprotocol/sdk", 1),
-                snippet=f'"@modelcontextprotocol/sdk": "{spec_val}"'[:120],
-                remediation="Upgrade @modelcontextprotocol/sdk to >=1.30.1 (1.x) or >=2.1.0 (2.x).",
-                cwe_id="CWE-770",
+                line=_line_of_substr(raw_lines, str(pkg_key), 1),
+                snippet=f'"{pkg_key}": "{spec_val}"'[:120],
+                remediation=remediation,
+                cwe_id=cwe_id,
                 confidence="high",
                 reachability="config",
             ))
@@ -563,11 +658,18 @@ def _scan_mcp_yaml(raw_src: str, file_label: str) -> list[Finding]:
     return out
 
 
-def _scan_codex_toml(raw_src: str, file_label: str, *, is_requirements: bool = False) -> list[Finding]:
+def _scan_codex_toml(
+    raw_src: str, file_label: str, extra_retirements: dict[str, tuple[str, str, str]] | None, reference_date: date | None,
+    *, is_requirements: bool = False,
+) -> list[Finding]:
     out = _scan_secrets_in_text(raw_src, file_label)
     doc = parse_toml(raw_src)
     raw_lines = raw_src.splitlines()
 
+    if not is_requirements:
+        out.extend(check_configured_models(
+            doc.data, raw_lines, file_label, extra_retirements, reference_date, doc.lines,
+        ))
     sandbox_mode = doc.data.get("sandbox_mode")
     sandbox_low = sandbox_mode.strip().lower() if isinstance(sandbox_mode, str) else ""
     if sandbox_low == "danger-full-access":
@@ -888,18 +990,24 @@ def _scan_github_workflow(raw_src: str, file_label: str) -> list[Finding]:
     return out
 
 
-def scan_manifest_source(raw_src: str, file_label: str) -> list[Finding]:
+def scan_manifest_source(
+    raw_src: str, file_label: str, *,
+    extra_retirements: dict[str, tuple[str, str, str]] | None = None,
+    reference_date: date | None = None,
+) -> list[Finding]:
     """Dispatch a manifest, coding-agent state, Codex TOML, skill, or workflow file."""
     posix_low = Path(file_label).as_posix().lower()
     low_name = Path(file_label).name.lower()
     if posix_low in (".claude/settings.json", ".claude/settings.local.json") or posix_low.endswith(
         ("/.claude/settings.json", "/.claude/settings.local.json")
     ):
-        return _scan_claude_settings(raw_src, file_label)
+        return _scan_claude_settings(raw_src, file_label, extra_retirements, reference_date)
     if low_name.endswith(".json"):
         return _scan_mcp_json(raw_src, file_label)
     if low_name.endswith(".toml"):
-        return _scan_codex_toml(raw_src, file_label, is_requirements=(low_name == "requirements.toml"))
+        return _scan_codex_toml(
+            raw_src, file_label, extra_retirements, reference_date, is_requirements=(low_name == "requirements.toml"),
+        )
     if low_name.endswith((".md", ".mdc")):
         return _scan_skill_markdown(raw_src, file_label)
     if low_name.endswith((".mcp.yaml", ".mcp.yml")) or low_name in ("mcp.yaml", "mcp.yml"):

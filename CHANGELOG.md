@@ -2,6 +2,81 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.7.0] - 2026-12-29
+
+### Review changes with less noise
+
+- Use `--format summary` to group findings by rule, severity and file count. `--max-findings` now limits stdout details while preserving full gate totals, posture scores, Action outputs and sidecar reports.
+- `--staged` reads the Git index. Staged and revision-based scans keep unchanged imports in scope. The new `agent-preflight-staged` hook runs once per commit.
+- Scan JSON explains path filtering, downgrades, expired suppressions and baseline matches. Inline directives must be in real line comments.
+- Baseline schema 2.0 counts occurrences and tracks severity. Legacy fingerprint lists still load. `diff-reports` highlights escalations, matches repeated findings individually and rejects incomplete reports.
+
+### Plan migrations
+
+- Pin the evaluation day with `--reference-date`. Use `inventory --production-only --fail-within 30` to gate upcoming and overdue migrations. The Markdown inventory includes deadlines and source locations.
+- Scan and inventory now share configured model extraction for Codex profiles, Claude settings and other supported agent configurations.
+- TypeScript request analysis separates API calls and scoped bindings and handles large tool definitions. Rust test annotations and Go value-only calls receive more precise handling.
+- Codemods keep edits local to supported requests, leave ambiguous arguments for review and preserve source encoding markers and line endings.
+
+### Verify results offline
+
+- The CLI validates bundle exports before writing them. SARIF and Codex exports distinguish repeated occurrences and same-line diagnostics. Identities can change when upgrading from 0.6.x.
+- Reports use portable paths and redact selected sensitive evidence. CycloneDX 1.6 represents remote servers and endpoints as services, and its serial number reflects the inventory content.
+- Lockfiles include supporting skill assets. CI checks the repository lock, and the release workflow uses a fixed date from the tagged commit for its three assets.
+- MCP audits compare complete tool snapshots and report missing tools and malformed input. Python stream handling now joins nested Responses item IDs and accepts populated Anthropic input blocks.
+- The strict benchmark uses the scan engine on 44 inert fixtures and checks 66 expected file/rule pairs plus cross-file evidence. The rule catalog remains at 25 rules across 13 coding-agent harnesses.
+
+### Upgrade notes
+
+Run `verify-lock` and review any newly tracked files before refreshing a lock. Review and regenerate old baselines to enable severity-aware matching. Missing targets, invalid policies and unreadable reports return exit code 2.
+
+## [0.6.5] - 2026-12-29
+
+### Added
+- **Expanded NVD-verified Python & npm MCP CVE pack (`APF306`)**:
+  - `fastmcp`: `CVE-2026-32871` (`< 3.2.0` SSRF) and `CVE-2026-156830` (`4.0.0 <= v < 4.2.8` authorization flaw; `3.4.17` on 3.x stays clean).
+  - `mcp-atlassian`: `CVE-2026-27825` / `CVE-2026-27826` (`< 0.17.0` arbitrary file write/RCE & SSRF; `>= 0.22.0` recommended).
+  - `model-context-shell`: `CVE-2026-160183` (unpatched allowlist bypass).
+  - `@pulumi/mcp-server`: `CVE-2026-82515` (`0.1.6 <= v < 0.3.0` missing authentication, Dec 29, 2026).
+  - `openclaw`: `CVE-2026-161555` (`<= 2026.12.23` `OpenShellFsBridge` host `.git`/hooks access, Dec 29, 2026).
+- Updated `README.md` advisory coverage summary and added `tests/test_v065_cve_pack.py`.
+
+## [0.6.4] - 2026-12-29
+
+### Added
+- **Python MCP dependency advisory scanner (`dep_scanner.py`)**: Scans `requirements*.txt` and `pyproject.toml` (`dependencies`, `optional-dependencies`, `dependency-groups`) offline using PEP 508 parsing and stdlib `parse_toml()`, handling extras (`mcp[cli]==1.28.0`), markers, `==`, `~=`, and `>=` floors without widening lockfile scope.
+- Added `@coding-solo/godot-mcp` (actual npm package name) alongside `godot-mcp` for `CVE-2026-161559`.
+- Added regression tests in `tests/test_v064_python_deps.py`.
+
+## [0.6.3] - 2026-12-29
+
+### Added
+- **Data-driven `MCP_PACKAGE_ADVISORIES` table (`manifest_scanner.py`, `harness_scanner.py`)** covering `package.json`, `npx`/`uvx` MCP manifests, and Continue array-form `mcpServers`:
+  - **`CVE-2026-160880`** (Dec 28, 2026 — CVSS 8.7): `@modelcontextprotocol/sdk` (`1.10.0 <= v < 1.30.1`, `2.0.0 <= v < 2.1.0`).
+  - **`CVE-2026-161558`** (Dec 29, 2026 — CVSS 8.7): `@gongrzhe/server-gmail-autoauth-mcp` / `gmail-mcp-server` (`1.1.10`–`1.1.11` path traversal).
+  - **`CVE-2026-161559`** (Dec 29, 2026 — CVSS 7.3): `godot-mcp` (`<= 0.1.1` unsafe reflection RCE).
+  - **`CVE-2026-125271`** (AWS 2026-176): `awslabs.aws-api-mcp-server` (`0.2.13 <= v < 1.5.1` policy bypass).
+- **Claude Code `sandbox.enabled: false` check (`APF307` ERROR)** in `.claude/settings*.json` (noting Dec 22 `resumption-2026-10-08` beta and Jan 5, 2027 experimental advisor sunset).
+- Linked the published GitHub Marketplace listing (`https://github.com/marketplace/actions/agent-preflight-security-gate`) in `README.md`.
+- Added regression tests in `tests/test_v063_dec29_cves.py`.
+
+## [0.6.2] - 2026-12-29
+
+### Changed
+- **Real-world false-positive tuning from 49-repo OSS audit**: Added `is_non_production_path()` (using repo-relative paths so temp directories are never misclassified) and **`--strict-paths`** to `cli.py`.
+- Default CLI scans now filter noisy production-only rules inside `tests/`, `test/`, `__tests__/`, `benches/`, `examples/`, `fixtures/`, `mocks/`, `testdata/`, and `*_test.*`/`*.test.*`/`*.spec.*` (`APF102`–`APF104`, `APF203`, `APF305`, and non-CVE `APF306`) and soften `APF302` there to a `NOTE` with an uncertainty label — while keeping all `CVE-*` advisories at full `ERROR` severity everywhere.
+- Added regression tests in `tests/test_v062_fp_tuning.py`.
+
+## [0.6.1] - 2026-12-28
+
+### Fixed
+- Fixed `.continue/config.yaml` dict-form `mcpServers` reporting findings against `"mcp.json"` at line `1` instead of the real file path and YAML line number.
+- Added `APF303` STDIO shell-wrapper (`sh -c`, `cmd /c`, etc.) detection inside Continue's array-form `mcpServers`.
+- Fixed `opencode.json` missing the shorthand string form `"permission": "allow"` (`APF307` ERROR).
+- Added **`AGENTS.override.md`** (Codex CLI), **`.continue/config.json`** (legacy Continue), and **`.roo/rules/*.md`** (Roo Code) across scanning, inventory, and lockfiles.
+- Updated `inventory.py` (and CycloneDX 1.6 AI-BOM) to include extensionless `.clinerules`/`.windsurfrules`/`.roorules`, Continue array-form `mcpServers`, and model IDs from `opencode.json`, `.aider.conf.yml`, and `.continue/config.yaml|json`.
+- Added regression tests in `tests/test_v061_audit_fixes.py`.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added

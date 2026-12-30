@@ -18,6 +18,7 @@ from agent_preflight.attack_chains import (
 )
 from agent_preflight.codemod import CodemodPatch, run_codemods, transform_source
 from agent_preflight.cyclonedx import build_cyclonedx_aibom, validate_cyclonedx_aibom
+from agent_preflight.dep_scanner import PYTHON_MCP_ADVISORIES, check_python_mcp_advisories, is_python_dep_target, scan_python_mcp_dependencies
 from agent_preflight.extra_lang_scanner import is_extra_lang_target, scan_extra_language_source
 from agent_preflight.harness_scanner import SUPPORTED_HARNESSES, detect_harness_name, is_harness_target, scan_harness_source
 from agent_preflight.html_report import render_html_report
@@ -30,6 +31,8 @@ from agent_preflight.inventory import (
     format_inventory_markdown,
 )
 from agent_preflight.manifest_scanner import (
+    MCP_PACKAGE_ADVISORIES,
+    check_mcp_package_advisories,
     check_vulnerable_mcp_ts_sdk,
     is_manifest_target,
     scan_manifest_source,
@@ -77,6 +80,7 @@ from agent_preflight.rules import (
     infer_model_provider,
     is_always_on_thinking_claude,
     is_anthropic_model,
+    is_non_production_path,
     resolve_retirement_status,
 )
 from agent_preflight.sarif import (
@@ -91,7 +95,9 @@ from agent_preflight.sarif import (
     sarif_to_json,
     validate_codex_csv,
     validate_codex_findings_json,
+    validate_sarif_report,
 )
+from agent_preflight.scan import scan_files
 from agent_preflight.stream_gate import (
     McpPolicyError,
     McpToolFirewall,
@@ -107,6 +113,7 @@ from agent_preflight.structured_data import (
     parse_toml,
     parse_yaml_lite,
 )
+from agent_preflight.triage import RuleSummary, apply_baseline, build_baseline, format_summary, summarize_rules
 
 __version__ = TOOL_VERSION
 
@@ -129,16 +136,19 @@ __all__ = [
     "FunctionSummary",
     "InventoryReport",
     "LockVerificationResult",
+    "MCP_PACKAGE_ADVISORIES",
     "McpAuditReport",
     "McpPolicyError",
     "McpServerEntry",
     "McpToolFirewall",
     "ModelUsage",
+    "PYTHON_MCP_ADVISORIES",
     "ProjectSymbolGraph",
     "RULES",
     "RULE_TO_ASI_MAP",
     "ReportDiffResult",
     "RuleMetadata",
+    "RuleSummary",
     "SAFE_AUTO_MODEL_MIGRATIONS",
     "SARIF_SCHEMA_URL",
     "SARIF_VERSION",
@@ -154,13 +164,17 @@ __all__ = [
     "ULTRAFAST_DOUBLING_DATE",
     "YamlDocument",
     "__version__",
+    "apply_baseline",
     "audit_mcp_snapshots",
+    "build_baseline",
     "build_codex_csv",
     "build_codex_findings_json",
     "build_cyclonedx_aibom",
     "build_inventory",
     "build_lockfile",
     "build_sarif_report",
+    "check_mcp_package_advisories",
+    "check_python_mcp_advisories",
     "check_vulnerable_mcp_ts_sdk",
     "check_deleted_deny_rules",
     "compute_asi_posture",
@@ -174,14 +188,17 @@ __all__ = [
     "format_markdown_pr",
     "format_mcp_audit_markdown",
     "format_report_diff_markdown",
+    "format_summary",
     "guard_tool_stream",
     "has_unicode_tag_smuggling",
     "infer_model_provider",
     "is_always_on_thinking_claude",
     "is_anthropic_model",
+    "is_non_production_path",
     "is_extra_lang_target",
     "is_harness_target",
     "is_manifest_target",
+    "is_python_dep_target",
     "is_lockable_agent_file",
     "map_rule_to_asi",
     "parse_toml",
@@ -191,12 +208,16 @@ __all__ = [
     "run_codemods",
     "sarif_to_json",
     "scan_extra_language_source",
+    "scan_files",
     "scan_harness_source",
     "scan_manifest_source",
     "scan_mcp_dependency_manifest",
+    "scan_python_mcp_dependencies",
+    "summarize_rules",
     "transform_source",
     "validate_codex_csv",
     "validate_codex_findings_json",
     "validate_cyclonedx_aibom",
+    "validate_sarif_report",
     "verify_lockfile",
 ]

@@ -47,14 +47,17 @@ jobs:
       - name: Run polyglot benchmark suite
         run: python benchmarks/evaluate.py --strict
 
+      - name: Verify the reviewed agent configuration
+        run: python -m agent_preflight verify-lock .
+
       - name: Dogfood agent-preflight on repository
         run: >
           python -m agent_preflight
-          --fail-on note
+          --strict-paths --fail-on note
           --format text
           src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
 
-      - name: Run offline doctor and live Codex Security schema checks
+      - name: Run doctor and offline Codex Security export checks
         shell: bash
         run: |
           python -m agent_preflight doctor
@@ -113,29 +116,46 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run composite action on clean repository paths
+        id: check
         uses: ./
         with:
           paths: "src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows"
           format: "sarif"
           sarif-out: "smoke.sarif"
-          fail-on: "error"
+          fail-on: "note"
+          strict-paths: "true"
+          verify-codex-schema: "true"
           python-version: "3.12"
+
+      - name: Check action counts and SARIF output
+        shell: bash
+        env:
+          FINDINGS: ${{ steps.check.outputs.findings-count }}
+          SUPPRESSED: ${{ steps.check.outputs.suppressed-count }}
+          SCANNED: ${{ steps.check.outputs.files-scanned }}
+        run: |
+          test "$FINDINGS" = 0
+          test "$SUPPRESSED" = 0
+          test "$SCANNED" -gt 0
+          python -c 'import json; assert json.load(open("smoke.sarif", encoding="utf-8"))["version"] == "2.1.0"'
+
+      - name: Exercise the inventory deadline with a pinned policy date
+        uses: ./
+        with:
+          command: "inventory"
+          production-only: "true"
+          reference-date: "2026-12-29"
+          fail-within: "0"
+          format: "cyclonedx"
+
+      - name: Verify the reviewed agent lock with the action
+        uses: ./
+        with:
+          command: "verify-lock"
+          format: "json"
 
   action-smoke-macos:
-    name: Action smoke / macos-latest (release & manual)
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
-    runs-on: macos-latest
-    timeout-minutes: 10
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Run composite action on clean repository paths
-        uses: ./
-        with:
-          paths: "src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows"
-          format: "sarif"
-          sarif-out: "smoke.sarif"
-          fail-on: "error"
-          python-version: "3.12"
+    uses: ./.github/workflows/smoke-macos.yml
+    with:
+      revision: ${{ github.sha }}

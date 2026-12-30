@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 from pathlib import Path
 from typing import Iterable
@@ -331,15 +332,20 @@ class ProjectSymbolGraph:
         self._root_dir: Path | None = None
 
     @classmethod
-    def build(cls, file_paths: Iterable[Path], root_dir: Path | None = None) -> "ProjectSymbolGraph":
+    def build(
+        cls, file_paths: Iterable[Path], root_dir: Path | None = None, *, sources: dict[Path, str] | None = None,
+    ) -> "ProjectSymbolGraph":
         """Build a symbol and taint-summary graph across all provided files."""
         graph = cls()
-        graph._root_dir = root_dir.resolve() if root_dir is not None else None
+        graph._root_dir = Path(os.path.abspath(root_dir)) if root_dir is not None else None
         for raw_file in file_paths:
-            abs_file = raw_file.resolve()
-            graph._known_files.add(abs_file)
+            if raw_file.suffix.lower() not in (".py", ".go", ".rs", *_JS_EXTS):
+                continue
+            abs_file = Path(os.path.abspath(raw_file))
             try:
-                raw_src = abs_file.read_text(encoding="utf-8", errors="ignore")
+                raw_src = sources[raw_file] if sources is not None else abs_file.read_text(
+                    encoding="utf-8-sig", errors="replace",
+                )
             except OSError:
                 continue
             graph.add_file(abs_file, raw_src)
@@ -347,7 +353,7 @@ class ProjectSymbolGraph:
 
     def add_file(self, abs_file: Path, raw_src: str) -> None:
         """Register one file's constants, imports, and function taint summaries."""
-        norm = abs_file.resolve()
+        norm = Path(os.path.abspath(abs_file))
         self._known_files.add(norm)
         suffix = norm.suffix.lower()
         str_map: dict[str, str] = {}
@@ -499,26 +505,30 @@ class ProjectSymbolGraph:
             bases.append(importer.parent.parent)
         for base in bases:
             candidate = base.joinpath(*parts) if parts else base
-            py_file = candidate.with_suffix(".py").resolve()
-            if py_file in self._known_files:
-                return py_file
-            init_file = (candidate / "__init__.py").resolve()
+            # Resolve against the selected snapshot only. Files on disk may
+            # differ from the index and imports need not exist on this machine.
+            if parts:
+                py_file = candidate.with_suffix(".py")
+                if py_file in self._known_files:
+                    return py_file
+            init_file = candidate / "__init__.py"
             if init_file in self._known_files:
                 return init_file
         return None
 
     def _resolve_js_module(self, importer: Path, rel_spec: str) -> Path | None:
-        base = (importer.parent / rel_spec).resolve()
+        base = Path(os.path.abspath(importer.parent / rel_spec))
         if base in self._known_files:
             return base
         for ext in _JS_EXTS:
-            cand = base.with_suffix(ext).resolve()
-            if cand in self._known_files:
-                return cand
-            cand_raw = Path(str(base) + ext).resolve()
+            if base.name and base.suffix.lower() in _JS_EXTS:
+                cand = base.with_suffix(ext)
+                if cand in self._known_files:
+                    return cand
+            cand_raw = Path(str(base) + ext)
             if cand_raw in self._known_files:
                 return cand_raw
-            idx = (base / f"index{ext}").resolve()
+            idx = base / f"index{ext}"
             if idx in self._known_files:
                 return idx
         return None
@@ -530,10 +540,10 @@ class ProjectSymbolGraph:
             bases.append(self._root_dir)
             bases.append(self._root_dir / "src")
         for base in bases:
-            cand = base.joinpath(*parts).with_suffix(".rs").resolve()
+            cand = base.joinpath(*parts).with_suffix(".rs")
             if cand in self._known_files:
                 return cand
-            mod_rs = base.joinpath(*parts, "mod.rs").resolve()
+            mod_rs = base.joinpath(*parts, "mod.rs")
             if mod_rs in self._known_files:
                 return mod_rs
         return None
@@ -582,7 +592,7 @@ class ProjectSymbolGraph:
 
     def resolve_for_file(self, abs_file: Path) -> tuple[dict[str, str], dict[str, int], dict[str, FunctionSummary]]:
         """Return (str_vars, num_vars, callee_summaries) imported into abs_file."""
-        norm = abs_file.resolve()
+        norm = Path(os.path.abspath(abs_file))
         str_vars: dict[str, str] = {}
         num_vars: dict[str, int] = {}
         summaries: dict[str, FunctionSummary] = {}

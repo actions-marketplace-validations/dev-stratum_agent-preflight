@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Iterable
 
 from agent_preflight.models import Finding, ScanReport
+from agent_preflight.reporting import markdown_cell, portable_path
 
 
 @dataclass(frozen=True)
@@ -52,13 +53,7 @@ class AttackChain:
 
 
 def _short_loc(item: Finding, repo_root: Path | None) -> str:
-    if repo_root is not None:
-        try:
-            rel = Path(item.file_path).resolve().relative_to(repo_root.resolve()).as_posix()
-            return f"{rel}:{item.line}"
-        except (ValueError, OSError):
-            pass
-    return f"{Path(item.file_path).name}:{item.line}"
+    return f"{portable_path(item.file_path, repo_root)}:{item.line}"
 
 
 def _pick_first(items: Iterable[Finding], rule_set: frozenset[str]) -> Finding | None:
@@ -182,7 +177,10 @@ def format_attack_chains_markdown(chains: list[AttackChain]) -> str:
     """Format synthesized attack chains as concise Markdown."""
     if not chains:
         return "## Attack Chains\n\nNo compound attack chains detected.\n"
-    lines = ["## Attack Chains", ""]
+    lines = [
+        "## Attack Chains", "",
+        "These findings occur in the same scan. Check whether they share a reachable path.", "",
+    ]
     for chain in chains:
         asi_txt = ", ".join(chain.owasp_asi)
         lines.append(f"### {chain.chain_id}: {chain.title} (`{chain.severity.upper()}` — {asi_txt})")
@@ -190,7 +188,7 @@ def format_attack_chains_markdown(chains: list[AttackChain]) -> str:
         lines.append(chain.rationale)
         lines.append("")
         for step in chain.steps:
-            lines.append(f"- **{step.stage}** — `{step.rule_id}` at `{step.location}`: {step.summary}")
+            lines.append(f"- **{step.stage}** — `{step.rule_id}` at `{markdown_cell(step.location)}`: {markdown_cell(step.summary)}")
         lines.append(f"- **Fix:** {chain.remediation}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"

@@ -114,7 +114,7 @@ def test_posture_cyclonedx_sarif_html_doctor_and_7_artifact_bundle(tmp_path: Pat
 
     assert main(["posture", "--no-config", "--format", "json", str(REPO_ROOT / "benchmarks" / "clean")]) == 0
     clean_p = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
-    assert clean_p["files_scanned"] == 20
+    assert clean_p["files_scanned"] == 22
     assert clean_p["score"] == 100 and clean_p["grade"] == "A"
     assert clean_p["attack_chains"] == []
 

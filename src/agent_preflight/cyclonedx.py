@@ -1,8 +1,9 @@
-"""Zero-dependency CycloneDX 1.6 AI-BOM JSON exporter and validator (never reads secret values)."""
+"""Deterministic CycloneDX 1.6 AI-BOM JSON export and structural checks."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -13,7 +14,7 @@ _UUID_URN_RE = re.compile(r"^urn:uuid:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-
 _ALLOWED_COMPONENT_TYPES: frozenset[str] = frozenset({
     "application", "framework", "library", "container", "platform",
     "operating-system", "device", "device-driver", "firmware", "file",
-    "machine-learning-model", "data", "cryptographic-asset", "service",
+    "machine-learning-model", "data", "cryptographic-asset",
 })
 
 
@@ -29,11 +30,20 @@ def _prop(name: str, value: str) -> dict[str, str]:
 def build_cyclonedx_aibom(inv: InventoryReport, repo_root: Path | None = None) -> dict[str, object]:
     """Convert an offline InventoryReport into a deterministic CycloneDX 1.6 AI-BOM document."""
     components: list[dict[str, object]] = []
-    bom_refs: list[str] = []
+    services: list[dict[str, object]] = []
+    used: set[str] = set()
 
-    for row in inv.models:
-        ref = f"model:{row.provider}:{row.model_id}"
-        bom_refs.append(ref)
+    def unique_ref(base: str) -> str:
+        candidate = base
+        index = 1
+        while candidate in used:
+            index += 1
+            candidate = f"{base}:{index}"
+        used.add(candidate)
+        return candidate
+
+    for row in sorted(inv.models, key=lambda model: (model.provider, model.model_id)):
+        ref = unique_ref(f"model:{row.provider}:{row.model_id}")
         props: list[dict[str, str]] = [
             _prop("agent-preflight:provider", row.provider),
             _prop("agent-preflight:is_fine_tune", "true" if row.is_fine_tune else "false"),
@@ -57,12 +67,12 @@ def build_cyclonedx_aibom(inv: InventoryReport, repo_root: Path | None = None) -
             "properties": props,
         })
 
-    for srv in inv.mcp_servers:
-        ref = f"mcp:{srv.source_file}:{srv.name}"
-        bom_refs.append(ref)
+    for srv in sorted(set(inv.mcp_servers), key=lambda entry: (
+        entry.source_file, entry.name, entry.transport, entry.launcher, str(entry.pinned),
+    )):
+        ref = unique_ref(f"mcp:{srv.source_file}:{srv.name}")
         pin_val = "unknown" if srv.pinned is None else ("true" if srv.pinned else "false")
-        components.append({
-            "type": "service",
+        server: dict[str, object] = {
             "bom-ref": ref,
             "name": srv.name,
             "properties": [
@@ -72,11 +82,25 @@ def build_cyclonedx_aibom(inv: InventoryReport, repo_root: Path | None = None) -
                 _prop("agent-preflight:pinned", pin_val),
                 _prop("agent-preflight:source_file", srv.source_file),
             ],
-        })
+        }
+        if srv.transport in ("stdio", "local") and "://" not in srv.launcher:
+            components.append({"type": "application", **server})
+        else:
+            services.append(server)
 
-    for sk in inv.agent_skills:
-        ref = f"skill:{sk}"
-        bom_refs.append(ref)
+    for endpoint in sorted(inv.endpoints, key=lambda entry: str(entry["endpoint"])):
+        route = str(endpoint["endpoint"])
+        props = [_prop("agent-preflight:kind", "api-endpoint")]
+        for key in ("sunset_date", "status", "days_remaining", "remediation"):
+            if key in endpoint:
+                props.append(_prop(f"agent-preflight:{key}", str(endpoint[key])))
+        locations = endpoint.get("locations")
+        if isinstance(locations, list):
+            props.extend(_prop("agent-preflight:location", str(loc)) for loc in locations)
+        services.append({"bom-ref": unique_ref(f"endpoint:{route}"), "name": route, "properties": props})
+
+    for sk in sorted(set(inv.agent_skills)):
+        ref = unique_ref(f"skill:{sk}")
         components.append({
             "type": "file",
             "bom-ref": ref,
@@ -86,18 +110,15 @@ def build_cyclonedx_aibom(inv: InventoryReport, repo_root: Path | None = None) -
             ],
         })
 
-    app_name = repo_root.resolve().name if repo_root is not None else "repository"
-    serial_seed = "|".join(sorted(bom_refs)) or f"empty:{app_name}:{inv.files_scanned}"
-
-    return {
+    # Directory names are machine-specific. Keep the optional repo_root argument for API compatibility.
+    doc: dict[str, object] = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.6",
-        "serialNumber": _deterministic_urn_uuid(serial_seed),
         "version": 1,
         "metadata": {
             "component": {
                 "type": "application",
-                "name": app_name,
+                "name": "repository",
             },
             "tools": {
                 "components": [
@@ -112,6 +133,11 @@ def build_cyclonedx_aibom(inv: InventoryReport, repo_root: Path | None = None) -
         },
         "components": components,
     }
+    if services:
+        doc["services"] = services
+    serial_seed = json.dumps(doc, sort_keys=True, separators=(",", ":"))
+    doc["serialNumber"] = _deterministic_urn_uuid(serial_seed)
+    return doc
 
 
 def validate_cyclonedx_aibom(doc: dict[str, object]) -> list[str]:
@@ -124,20 +150,33 @@ def validate_cyclonedx_aibom(doc: dict[str, object]) -> list[str]:
     serial = doc.get("serialNumber")
     if not isinstance(serial, str) or not _UUID_URN_RE.match(serial):
         errs.append(f"serialNumber invalid: {serial!r}")
-    if doc.get("version") != 1:
+    if type(doc.get("version")) is not int or doc.get("version") != 1:
         errs.append("version must be integer 1")
-    comps = doc.get("components")
-    if not isinstance(comps, list):
-        errs.append("components must be a list")
-        return errs
-    for idx, comp in enumerate(comps):
-        if not isinstance(comp, dict):
-            errs.append(f"components[{idx}] must be an object")
+    used: set[str] = set()
+    for section in ("components", "services"):
+        rows = doc.get(section, [] if section == "services" else None)
+        if not isinstance(rows, list):
+            errs.append(f"{section} must be a list")
             continue
-        if comp.get("type") not in _ALLOWED_COMPONENT_TYPES:
-            errs.append(f"components[{idx}].type invalid: {comp.get('type')!r}")
-        if not isinstance(comp.get("name"), str) or not comp["name"].strip():
-            errs.append(f"components[{idx}].name must be a non-empty string")
-        if not isinstance(comp.get("bom-ref"), str) or not comp["bom-ref"].strip():
-            errs.append(f"components[{idx}].bom-ref must be a non-empty string")
+        for idx, row in enumerate(rows):
+            label = f"{section}[{idx}]"
+            if not isinstance(row, dict):
+                errs.append(f"{label} must be an object")
+                continue
+            kind = row.get("type")
+            if section == "components" and (not isinstance(kind, str) or kind not in _ALLOWED_COMPONENT_TYPES):
+                errs.append(f"{label}.type invalid")
+            if not isinstance(row.get("name"), str) or not row["name"].strip():
+                errs.append(f"{label}.name must be a non-empty string")
+            ref = row.get("bom-ref")
+            if not isinstance(ref, str) or not ref.strip() or ref in used:
+                errs.append(f"{label}.bom-ref must be a unique non-empty string")
+            else:
+                used.add(ref)
+            props = row.get("properties", [])
+            if not isinstance(props, list) or any(
+                not isinstance(prop, dict) or not isinstance(prop.get("name"), str)
+                or not isinstance(prop.get("value"), str) for prop in props
+            ):
+                errs.append(f"{label}.properties must contain string name/value pairs")
     return errs

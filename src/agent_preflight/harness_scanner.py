@@ -7,9 +7,9 @@ import re
 from datetime import date
 from pathlib import Path
 
-from agent_preflight.manifest_scanner import check_vulnerable_mcp_ts_sdk, scan_manifest_source
+from agent_preflight.manifest_scanner import check_mcp_package_advisories, scan_manifest_source
 from agent_preflight.models import Category, Finding, Severity
-from agent_preflight.rules import match_retired_model
+from agent_preflight.model_settings import check_configured_models
 from agent_preflight.structured_data import parse_yaml_lite
 
 SUPPORTED_HARNESSES: tuple[str, ...] = (
@@ -40,7 +40,7 @@ def _norm_parts(target: Path) -> tuple[str, str]:
 def detect_harness_name(abs_item: Path) -> str | None:
     """Identify which coding-agent harness owns a config or instruction file."""
     low_name, posix_low = _norm_parts(abs_item)
-    if low_name in ("codex.toml", "requirements.toml") or posix_low.endswith(("/.codex/config.toml", "/.codex/requirements.toml")) or posix_low in (".codex/config.toml", ".codex/requirements.toml"):
+    if low_name in ("codex.toml", "requirements.toml", "agents.md", "agents.override.md") or posix_low.endswith(("/.codex/config.toml", "/.codex/requirements.toml")) or posix_low in (".codex/config.toml", ".codex/requirements.toml"):
         return "codex"
     if low_name == "claude.md" or low_name == "claude_desktop_config.json" or posix_low in (".claude/settings.json", ".claude/settings.local.json") or posix_low.endswith(("/.claude/settings.json", "/.claude/settings.local.json")) or "/.claude/skills/" in posix_low or posix_low.startswith(".claude/skills/"):
         return "claude-code"
@@ -56,11 +56,11 @@ def detect_harness_name(abs_item: Path) -> str | None:
         return "windsurf"
     if low_name == "cline_mcp_settings.json" or low_name == ".clinerules" or "/.clinerules/" in posix_low or posix_low.startswith(".clinerules/"):
         return "cline"
-    if low_name in (".roomodes", ".roorules") or posix_low == ".roo/mcp.json" or posix_low.endswith("/.roo/mcp.json"):
+    if low_name in (".roomodes", ".roorules") or posix_low == ".roo/mcp.json" or posix_low.endswith("/.roo/mcp.json") or "/.roo/rules/" in posix_low or posix_low.startswith(".roo/rules/"):
         return "roo-code"
     if low_name in (".aider.conf.yml", "conventions.md"):
         return "aider"
-    if posix_low == ".continue/config.yaml" or posix_low.endswith("/.continue/config.yaml") or "/.continue/mcpservers/" in posix_low or posix_low.startswith(".continue/mcpservers/") or "/.continue/rules/" in posix_low or posix_low.startswith(".continue/rules/"):
+    if posix_low in (".continue/config.yaml", ".continue/config.json") or posix_low.endswith(("/.continue/config.yaml", "/.continue/config.json")) or "/.continue/mcpservers/" in posix_low or posix_low.startswith(".continue/mcpservers/") or "/.continue/rules/" in posix_low or posix_low.startswith(".continue/rules/"):
         return "continue"
     if posix_low == ".cursor/mcp.json" or posix_low.endswith("/.cursor/mcp.json") or "/.cursor/rules/" in posix_low or posix_low.startswith(".cursor/rules/"):
         return "cursor"
@@ -70,17 +70,17 @@ def detect_harness_name(abs_item: Path) -> str | None:
 
 
 def is_harness_target(abs_item: Path) -> bool:
-    """Return True for files owned by the extended v0.6.0 harness scanner."""
+    """Return True for files handled by the extended harness scanner."""
     low_name, posix_low = _norm_parts(abs_item)
-    if low_name in ("opencode.json", "gemini.md", ".windsurfrules", ".clinerules", ".roomodes", ".roorules", ".aider.conf.yml", "conventions.md"):
+    if low_name in ("opencode.json", "gemini.md", "agents.override.md", ".windsurfrules", ".clinerules", ".roomodes", ".roorules", ".aider.conf.yml", "conventions.md"):
         return True
-    if posix_low in (".gemini/settings.json", ".roo/mcp.json", ".continue/config.yaml", ".github/copilot-instructions.md"):
+    if posix_low in (".gemini/settings.json", ".roo/mcp.json", ".continue/config.yaml", ".continue/config.json", ".github/copilot-instructions.md"):
         return True
-    if posix_low.endswith(("/.gemini/settings.json", "/.roo/mcp.json", "/.continue/config.yaml", "/.github/copilot-instructions.md")):
+    if posix_low.endswith(("/.gemini/settings.json", "/.roo/mcp.json", "/.continue/config.yaml", "/.continue/config.json", "/.github/copilot-instructions.md")):
         return True
     if (posix_low.startswith(".github/instructions/") or "/.github/instructions/" in posix_low) and low_name.endswith(".instructions.md"):
         return True
-    for folder_seg in (".gemini/skills/", ".windsurf/rules/", ".devin/rules/", ".clinerules/", ".continue/rules/"):
+    for folder_seg in (".gemini/skills/", ".windsurf/rules/", ".devin/rules/", ".clinerules/", ".continue/rules/", ".roo/rules/"):
         if (posix_low.startswith(folder_seg) or f"/{folder_seg}" in posix_low) and low_name.endswith((".md", ".mdc")):
             return True
     if (posix_low.startswith(".continue/mcpservers/") or "/.continue/mcpservers/" in posix_low) and low_name.endswith((".yaml", ".yml", ".json")):
@@ -94,34 +94,6 @@ def _line_of(raw_lines: list[str], needle: str, fallback: int = 1) -> int:
             if needle in txt:
                 return idx
     return max(1, fallback)
-
-
-def _check_model_value(
-    raw_model: str,
-    file_label: str,
-    line_no: int,
-    extra_retirements: dict[str, tuple[str, str, str]] | None,
-    reference_date: date | None,
-) -> Finding | None:
-    cleaned = raw_model.strip()
-    candidate = cleaned.split("/", 1)[1] if "/" in cleaned else cleaned
-    hit = match_retired_model(candidate, extra_retirements=extra_retirements, reference_date=reference_date)
-    if hit is None:
-        return None
-    _key, sunset_iso, status, repl_note, sev, delta_days = hit
-    timing = f"shut down on {sunset_iso}" if status == "shutdown" else f"retires in {delta_days}d ({sunset_iso})"
-    return Finding(
-        rule_id="APF001",
-        severity=sev,
-        category=Category.MIGRATION,
-        message=f"Model '{cleaned}' {timing}; migrate to {repl_note}.",
-        file_path=file_label,
-        line=max(1, line_no),
-        snippet=cleaned[:120],
-        remediation=f"Replace '{cleaned}' with {repl_note.split(' (', 1)[0]}.",
-        confidence="high",
-        reachability="config",
-    )
 
 
 def _scan_markdown_via_manifest(raw_src: str, file_label: str) -> list[Finding]:
@@ -153,14 +125,24 @@ def _scan_opencode_json(
         return out
     raw_lines = raw_src.splitlines()
 
-    model_val = parsed.get("model")
-    if isinstance(model_val, str):
-        hit = _check_model_value(model_val, file_label, _line_of(raw_lines, model_val), extra_retirements, reference_date)
-        if hit is not None:
-            out.append(hit)
+    out.extend(check_configured_models(parsed, raw_lines, file_label, extra_retirements, reference_date))
 
     perms = parsed.get("permission")
-    if isinstance(perms, dict):
+    if isinstance(perms, str) and perms.strip().lower() == "allow":
+        out.append(Finding(
+            rule_id="APF307",
+            severity=Severity.ERROR,
+            category=Category.SECURITY,
+            message="opencode.json sets permission = 'allow', overriding default .env deny rules.",
+            file_path=file_label,
+            line=_line_of(raw_lines, '"permission"'),
+            snippet='"permission": "allow"',
+            remediation="Use explicit per-command allow rules or `opencode --auto` to preserve default deny rules.",
+            cwe_id="CWE-250",
+            confidence="high",
+            reachability="config",
+        ))
+    elif isinstance(perms, dict):
         if str(perms.get("*", "")).strip().lower() == "allow":
             out.append(Finding(
                 rule_id="APF307",
@@ -281,12 +263,9 @@ def _scan_aider_conf(
     doc = parse_yaml_lite(raw_src)
     if not isinstance(doc.data, dict):
         return out
-    for model_key in ("model", "weak-model", "editor-model"):
-        raw_m = doc.data.get(model_key)
-        if isinstance(raw_m, str):
-            hit = _check_model_value(raw_m, file_label, doc.lines.get(model_key, 1), extra_retirements, reference_date)
-            if hit is not None:
-                out.append(hit)
+    out.extend(check_configured_models(
+        doc.data, raw_src.splitlines(), file_label, extra_retirements, reference_date, doc.lines,
+    ))
     if doc.data.get("yes-always") is True:
         out.append(Finding(
             rule_id="APF307", severity=Severity.WARNING, category=Category.SECURITY,
@@ -306,7 +285,15 @@ def _scan_continue_mcp_array(raw_list: list[object], raw_lines: list[str], file_
         cmd = str(entry.get("command", "") or "").strip()
         args_raw = entry.get("args", [])
         args_list = [str(x) for x in args_raw] if isinstance(args_raw, list) else []
-        if Path(cmd).name.lower() in ("npx", "uvx", "pipx", "bunx"):
+        cmd_leaf = Path(cmd).name.lower()
+        if cmd_leaf in ("sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh") and any(fl in args_list for fl in ("-c", "/c", "-Command", "-command")):
+            out.append(Finding(
+                rule_id="APF303", severity=Severity.ERROR, category=Category.SECURITY,
+                message=f"Continue MCP server '{srv_name}' invokes a shell wrapper ({cmd_leaf}).",
+                file_path=file_label, line=_line_of(raw_lines, cmd), snippet=f"{cmd} {' '.join(args_list)}"[:120],
+                remediation="Invoke the MCP binary directly with structured argv instead of spawning a shell.", cwe_id="CWE-250", confidence="high", reachability="config",
+            ))
+        if cmd_leaf in ("npx", "uvx", "pipx", "bunx"):
             pkg = next((a for a in args_list if not a.startswith("-")), "")
             if pkg:
                 is_latest = pkg.lower().endswith("@latest")
@@ -318,15 +305,16 @@ def _scan_continue_mcp_array(raw_list: list[object], raw_lines: list[str], file_
                         file_path=file_label, line=_line_of(raw_lines, pkg), snippet=f"{cmd} {' '.join(args_list)}"[:120],
                         remediation="Pin an exact version (e.g. pkg@1.2.3).", cwe_id="CWE-1357", confidence="high", reachability="config",
                     ))
-                elif pkg.lower().startswith("@modelcontextprotocol/sdk@"):
-                    ver_part = pkg.rsplit("@", 1)[1]
-                    is_vuln, is_range = check_vulnerable_mcp_ts_sdk(ver_part)
-                    if is_vuln:
+                elif "==" in pkg or (pkg.count("@") >= 1 and not pkg.startswith("@") or pkg.count("@") >= 2):
+                    pkg_name, ver_part = pkg.split("==", 1) if "==" in pkg else pkg.rsplit("@", 1)
+                    adv_hit = check_mcp_package_advisories(pkg_name, ver_part)
+                    if adv_hit is not None:
+                        cve_id, detail, remediation, cwe_id, is_range = adv_hit
                         out.append(Finding(
                             rule_id="APF306", severity=Severity.WARNING if is_range else Severity.ERROR, category=Category.SECURITY,
-                            message=f"CVE-2026-160880 (CVSS 8.7): Continue MCP server '{srv_name}' uses vulnerable @modelcontextprotocol/sdk@{ver_part}.",
+                            message=f"{cve_id} ({detail}): Continue MCP server '{srv_name}' uses vulnerable {pkg_name}@{ver_part}.",
                             file_path=file_label, line=_line_of(raw_lines, pkg), snippet=pkg[:120],
-                            remediation="Upgrade @modelcontextprotocol/sdk to >=1.30.1 (1.x) or >=2.1.0 (2.x).", cwe_id="CWE-770", confidence="high", reachability="config",
+                            remediation=remediation, cwe_id=cwe_id, confidence="high", reachability="config",
                         ))
         url_val = str(entry.get("url", "") or "").strip()
         if url_val and _NON_LOOPBACK_HTTP_RE.match(url_val):
@@ -362,30 +350,35 @@ def _scan_continue_config(
         if item.rule_id == "APF302"
     ]
     data: object = None
+    locations: dict[str, int] = {}
     if file_label.lower().endswith(".json"):
         try:
             data = json.loads(raw_src)
         except json.JSONDecodeError:
             return out
     else:
-        data = parse_yaml_lite(raw_src).data
+        doc = parse_yaml_lite(raw_src)
+        data, locations = doc.data, doc.lines
     if not isinstance(data, dict):
         return out
     raw_lines = raw_src.splitlines()
 
-    models_obj = data.get("models")
-    if isinstance(models_obj, list):
-        for m_entry in models_obj:
-            if isinstance(m_entry, dict) and isinstance(m_entry.get("model"), str):
-                hit = _check_model_value(m_entry["model"], file_label, _line_of(raw_lines, m_entry["model"]), extra_retirements, reference_date)
-                if hit is not None:
-                    out.append(hit)
+    out.extend(check_configured_models(data, raw_lines, file_label, extra_retirements, reference_date, locations))
 
     mcp_obj = data.get("mcpServers")
     if isinstance(mcp_obj, list):
         out.extend(_scan_continue_mcp_array(mcp_obj, raw_lines, file_label))
     elif isinstance(mcp_obj, dict):
-        out.extend(scan_manifest_source(json.dumps({"mcpServers": mcp_obj}), "mcp.json"))
+        for item in scan_manifest_source(json.dumps({"mcpServers": mcp_obj}), "mcp.json"):
+            if item.rule_id == "APF302":
+                continue
+            token_hint = item.snippet.split("=", 1)[-1].strip() if "=" in item.snippet else item.snippet.split(" ", 1)[0].strip()
+            out.append(Finding(
+                rule_id=item.rule_id, severity=item.severity, category=item.category, message=item.message,
+                file_path=file_label, line=_line_of(raw_lines, token_hint, 1), column=item.column,
+                snippet=item.snippet, remediation=item.remediation, cwe_id=item.cwe_id,
+                confidence=item.confidence, reachability="config",
+            ))
     return out
 
 
@@ -434,7 +427,7 @@ def scan_harness_source(
         return scan_manifest_source(raw_src, file_label)
     if low_name == ".aider.conf.yml":
         return _scan_aider_conf(raw_src, file_label, extra_retirements, reference_date)
-    if posix_low == ".continue/config.yaml" or posix_low.endswith("/.continue/config.yaml") or ".continue/mcpservers/" in posix_low:
+    if posix_low in (".continue/config.yaml", ".continue/config.json") or posix_low.endswith(("/.continue/config.yaml", "/.continue/config.json")) or ".continue/mcpservers/" in posix_low:
         return _scan_continue_config(raw_src, file_label, extra_retirements, reference_date)
     if low_name == ".roomodes":
         return _scan_roomodes(raw_src, file_label)
