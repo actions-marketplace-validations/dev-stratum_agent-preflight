@@ -91,7 +91,7 @@ inputs:
     required: false
     default: "false"
   python-version:
-    description: "Python version to configure via actions/setup-python@v5."
+    description: "Python version to configure via actions/setup-python."
     required: false
     default: "3.12"
   verify-codex-schema:
@@ -129,7 +129,8 @@ runs:
   using: "composite"
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v5
+      id: setup
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.python-version }}
 
@@ -138,6 +139,7 @@ runs:
       shell: bash
       env:
         APF_ACTION_PATH: ${{ github.action_path }}
+        APF_PYTHON: ${{ steps.setup.outputs.python-path }}
         APF_COMMAND: ${{ inputs.command }}
         APF_PATHS: ${{ inputs.paths }}
         APF_FORMAT: ${{ inputs.format }}
@@ -162,18 +164,14 @@ runs:
         APF_VERIFY_CODEX: ${{ inputs.verify-codex-schema }}
       run: |
         set -euo pipefail
-        if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
-          SEP=";"
-        else
-          SEP=":"
-        fi
-        export PYTHONPATH="${APF_ACTION_PATH}/src${PYTHONPATH:+${SEP}${PYTHONPATH}}"
+        # The checkout is input data. Only the Action supplies Python modules.
+        APF=("${APF_PYTHON}" -I -S -B -X utf8 "${APF_ACTION_PATH}/scripts/run_action.py")
 
         IFS=' ' read -r -a TARGET_PATHS <<< "${APF_PATHS:-.}"
         CMD="${APF_COMMAND:-scan}"
 
         if [[ "${CMD}" == "doctor" ]]; then
-          python -m agent_preflight doctor
+          "${APF[@]}" doctor
           exit $?
         fi
 
@@ -182,7 +180,7 @@ runs:
           if [[ "${APF_FORMAT}" == "json" ]]; then
             ARGS+=("--format" "json")
           fi
-          python -m agent_preflight "${ARGS[@]}" -- "${TARGET_PATHS[@]}"
+          "${APF[@]}" "${ARGS[@]}" -- "${TARGET_PATHS[@]}"
           exit $?
         fi
 
@@ -213,7 +211,7 @@ runs:
               ARGS+=("--fail-within" "${APF_FAIL_WITHIN}")
             fi
           fi
-          python -m agent_preflight "${ARGS[@]}" "${COMMON[@]}" -- "${TARGET_PATHS[@]}"
+          "${APF[@]}" "${ARGS[@]}" "${COMMON[@]}" -- "${TARGET_PATHS[@]}"
           exit $?
         fi
         if [[ "${CMD}" != "scan" ]]; then
@@ -262,4 +260,4 @@ runs:
           ARGS+=("--verify-codex-schema")
         fi
 
-        python -m agent_preflight "${ARGS[@]}" "${COMMON[@]}" -- "${TARGET_PATHS[@]}"
+        "${APF[@]}" "${ARGS[@]}" "${COMMON[@]}" -- "${TARGET_PATHS[@]}"

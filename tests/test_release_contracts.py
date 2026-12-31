@@ -91,7 +91,12 @@ def test_published_assets_are_rebuilt_from_the_same_inputs_with_read_only_access
     assert len(commands) == 2 and commands == report_commands(verify)
     for workflow in (release, verify):
         assert 'REFERENCE_DATE="$(git log -1 --format=%cs HEAD)"' in workflow
-    names = {"aibom.cdx.json", "owasp-asi-scorecard.md", "SHA256SUMS.txt"}
+        assert 'python -I -S scripts/build_zipapp.py --output-dir "${ASSET_DIR}"' in workflow
+        assert "sha256sum aibom.cdx.json owasp-asi-scorecard.md >> SHA256SUMS.txt" in workflow
+    assert 'python -I -S "${ASSET_DIR}/agent-preflight.pyz" demo' in release
+    assert 'python -I -S "${ASSET_DIR}/agent-preflight.pyz" doctor' in release
+    names = {"agent-preflight.pyz", "aibom.cdx.json", "owasp-asi-scorecard.md", "SHA256SUMS.txt"}
+    assert set(re.findall(r'"\${ASSET_DIR}/([\w.-]+)"', release.split("gh release create")[1])) == names
     assert set(re.findall(r"--pattern ([\w.-]+)", verify)) == names
     assert verify.index('cmp "$file"') < verify.index("sha256sum --strict --check SHA256SUMS.txt")
 
@@ -124,6 +129,8 @@ def test_release_notes_and_public_references_match_the_tag() -> None:
     assert heading.startswith("### ") and heading[4:].strip() and notes.strip()
     assert "@" + tag in notes and "SHA256SUMS.txt" in notes
     assert "releases/tag/" + tag in _read("README.md")
+    assert "releases/download/" + tag + "/agent-preflight.pyz" in _read("README.md")
+    assert "rev: " + tag in _read("docs/usage.md")
     workflow = _read(".github/workflows/release.yml")
     assert "release_title.txt" in workflow and "release_notes.md" in workflow
 

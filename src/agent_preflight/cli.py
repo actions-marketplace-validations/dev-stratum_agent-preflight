@@ -6,13 +6,15 @@ import argparse
 import io
 import json
 import sys
+from datetime import date
+from importlib.resources import files
 from pathlib import Path
 from typing import Sequence
 
 from agent_preflight.agent_lock import DEFAULT_LOCKFILE_NAME, build_lockfile, verify_lockfile
 from agent_preflight.artifacts import build_artifacts, scan_json, write_artifacts
 from agent_preflight.attack_chains import correlate_attack_chains, format_attack_chains_markdown
-from agent_preflight.codemod import run_codemods
+from agent_preflight.codemod import run_codemods, transform_source
 from agent_preflight.cyclonedx import build_cyclonedx_aibom, validate_cyclonedx_aibom
 from agent_preflight.git_inputs import _parse_unified_diff_hunks as _parse_unified_diff_hunks
 from agent_preflight.git_inputs import git_diff_hunks, index_entries, read_index
@@ -24,6 +26,7 @@ from agent_preflight.models import TOOL_VERSION, Category, Finding, ScanReport, 
 from agent_preflight.owasp_asi import AsiPosture, compute_asi_posture, format_asi_markdown, map_rule_to_asi
 from agent_preflight.project import _find_project_config as _find_project_config
 from agent_preflight.project import load_project, reference_day, validate_rules
+from agent_preflight.py_scanner import scan_python_source
 from agent_preflight.reporting import portable_path
 from agent_preflight.report_diff import diff_scan_reports, format_report_diff_markdown
 from agent_preflight.rules import (
@@ -49,7 +52,7 @@ from agent_preflight.stream_gate import McpPolicyError, McpToolFirewall
 from agent_preflight.triage import apply_baseline, build_baseline, format_summary, limit_details
 
 _SUBCOMMANDS: frozenset[str] = frozenset({
-    "scan", "posture", "inventory", "audit-mcp", "lock", "verify-lock", "diff-reports", "doctor",
+    "scan", "posture", "inventory", "audit-mcp", "lock", "verify-lock", "diff-reports", "doctor", "demo",
 })
 
 
@@ -231,13 +234,47 @@ def _run_diff_reports_cli(raw_args: Sequence[str]) -> int:
     return 1 if delta.has_regressions(opts.fail_on) else 0
 
 
+def _run_demo_cli(raw_args: Sequence[str]) -> int:
+    """Run a real scan, preview and rescan without loading any project files."""
+    parser = argparse.ArgumentParser(
+        prog="agent-preflight demo",
+        description="Try an offline migration review on a built-in Python sample.",
+    )
+    parser.parse_args(raw_args)
+    day = date(2026, 12, 31)
+    label = "app.py"
+    source = (
+        'client.responses.create(model="gpt-4.1-mini", input="Hello")\n'
+        'client.audio.speech.create(model="gpt-4o-mini-tts", voice="alloy", input="Hello")\n'
+    )
+    before, _ = scan_python_source(source, label, reference_date=day)
+    preview, _ = transform_source(source, label, allow_model_migrations=True)
+    after, _ = scan_python_source(preview, label, reference_date=day)
+
+    print(f"Offline migration demo | Sample date {day}")
+    print("Only the built-in sample is scanned. No files change and no API calls run.")
+    print(f"\n1. Before | {len(before)} findings")
+    for item in before:
+        deadline = item.message.partition(";")[0]
+        print(f"   {item.file_path}:{item.line}  {item.rule_id}  {deadline}")
+    print("\n2. Preview | Proposed edit in memory")
+    for old, new in zip(source.splitlines(), preview.splitlines()):
+        if old != new:
+            print(f"   - {old}\n   + {new}")
+    print(f"\n3. After | {len(after)} remaining")
+    for item in after:
+        print(f"   {item.file_path}:{item.line}  {item.rule_id}  {item.message.partition(';')[0]}")
+    print("   The speech replacement requires the Realtime API. Test before deploying.")
+    return 0
+
+
 def _run_doctor_cli(raw_args: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="agent-preflight doctor")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     opts = parser.parse_args(raw_args)
 
     py_ok = sys.version_info >= (3, 10)
-    py_typed_file = Path(__file__).resolve().parent / "py.typed"
+    py_typed_file = files("agent_preflight").joinpath("py.typed")
     py_typed_ok = py_typed_file.is_file() and py_typed_file.read_bytes() == b"\n"
     sample = ScanReport(
         findings=[Finding(rule_id="APF201", severity=Severity.ERROR, category=Category.SECURITY, message="Self-test finding.", file_path="src/demo.py", line=1, snippet="os.system(x)", remediation="Use subprocess.run with shell=False.", cwe_id="CWE-78", confidence="high")],
@@ -307,7 +344,7 @@ def _build_scan_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent-preflight",
         description="Offline AI/MCP and API migration checks. Use scan (default) or a command below.",
-        epilog="Commands: scan, posture, inventory, lock, verify-lock, audit-mcp, diff-reports, doctor. "
+        epilog="Commands: demo, scan, posture, inventory, lock, verify-lock, audit-mcp, diff-reports, doctor. "
                "Run agent-preflight COMMAND --help for details.",
     )
     parser.add_argument("paths", nargs="*", default=["."])
@@ -490,11 +527,13 @@ def _run_scan_cli(raw_args: Sequence[str]) -> int:
 
 
 def _dispatch(argv: Sequence[str] | None = None) -> int:
-    """Dispatch scan (default), posture, inventory, audit-mcp, lock, verify-lock, diff-reports, or doctor."""
+    """Dispatch a subcommand, defaulting to a scan."""
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0] in _SUBCOMMANDS:
         sub = raw[0]
         rest = raw[1:]
+        if sub == "demo":
+            return _run_demo_cli(rest)
         if sub == "posture":
             return _run_posture_cli(rest)
         if sub == "inventory":

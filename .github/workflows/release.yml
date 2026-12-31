@@ -47,16 +47,18 @@ jobs:
           python -m agent_preflight --strict-paths --fail-on note --format text --verify-codex-schema src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows
           python -m agent_preflight doctor
 
-      - name: Prepare CycloneDX AI-BOM, scorecard and SHA256SUMS
+      - name: Build and test the standalone CLI, reports and checksums
         shell: bash
         run: |
           set -euo pipefail
           ASSET_DIR="${RUNNER_TEMP}/apf_release_assets"
-          mkdir -p "${ASSET_DIR}"
+          python -I -S scripts/build_zipapp.py --output-dir "${ASSET_DIR}"
+          python -I -S "${ASSET_DIR}/agent-preflight.pyz" doctor
+          python -I -S "${ASSET_DIR}/agent-preflight.pyz" demo
           REFERENCE_DATE="$(git log -1 --format=%cs HEAD)"
           python -m agent_preflight inventory --format cyclonedx --reference-date "${REFERENCE_DATE}" src integrations sdks > "${ASSET_DIR}/aibom.cdx.json"
           python -m agent_preflight posture --format markdown --reference-date "${REFERENCE_DATE}" src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows > "${ASSET_DIR}/owasp-asi-scorecard.md"
-          (cd "${ASSET_DIR}" && sha256sum aibom.cdx.json owasp-asi-scorecard.md > SHA256SUMS.txt && sha256sum --check SHA256SUMS.txt)
+          (cd "${ASSET_DIR}" && sha256sum aibom.cdx.json owasp-asi-scorecard.md >> SHA256SUMS.txt && sha256sum --strict --check SHA256SUMS.txt)
           python - <<'PY'
           import os
           from pathlib import Path
@@ -102,6 +104,7 @@ jobs:
             --title "$(cat "${RUNNER_TEMP}/release_title.txt")" \
             --notes-file "${RUNNER_TEMP}/release_notes.md" \
             --verify-tag \
+            "${ASSET_DIR}/agent-preflight.pyz" \
             "${ASSET_DIR}/aibom.cdx.json" \
             "${ASSET_DIR}/owasp-asi-scorecard.md" \
             "${ASSET_DIR}/SHA256SUMS.txt"

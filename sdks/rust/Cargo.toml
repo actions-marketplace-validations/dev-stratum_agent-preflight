@@ -1,6 +1,6 @@
 [package]
 name = "agent_preflight_sdk"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 license = "MIT"
 description = "Validate streamed tool calls and check MCP tool definitions before dispatch in Rust. No runtime dependencies."

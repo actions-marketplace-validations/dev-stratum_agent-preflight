@@ -9,6 +9,7 @@ on:
       - ".github/workflows/release.yml"
       - ".github/workflows/verify-release.yml"
       - ".github/workflows/smoke-macos.yml"
+      - "scripts/build_zipapp.py"
 
 permissions:
   contents: read
@@ -36,14 +37,21 @@ jobs:
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "Verifying $tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # A push to main can still be verifying the previous three-asset release.
+          with_app="$(jq -n --arg tag "$tag" '($tag | ltrimstr("v") | split(".") | map(tonumber)) >= [0,7,2]')"
+          echo "with_app=$with_app" >> "$GITHUB_OUTPUT"
           gh api "repos/$GH_REPO/releases/tags/$tag" > "$RUNNER_TEMP/release.json"
-          jq -e --arg tag "$tag" '
+          jq -e --arg tag "$tag" --argjson with_app "$with_app" '
             .tag_name == $tag and .draft == false and .prerelease == false and
             .published_at != null and all(.assets[]; .state == "uploaded") and
-            ([.assets[].name] | sort) == ["SHA256SUMS.txt", "aibom.cdx.json", "owasp-asi-scorecard.md"]
+            ([.assets[].name] | sort) == (["SHA256SUMS.txt", "aibom.cdx.json", "owasp-asi-scorecard.md"]
+                + (if $with_app then ["agent-preflight.pyz"] else [] end) | sort)
           ' "$RUNNER_TEMP/release.json"
-          gh release download "$tag" --dir "$RUNNER_TEMP/downloads" \
-            --pattern aibom.cdx.json --pattern owasp-asi-scorecard.md --pattern SHA256SUMS.txt
+          patterns=(--pattern aibom.cdx.json --pattern owasp-asi-scorecard.md --pattern SHA256SUMS.txt)
+          if [[ "$with_app" == true ]]; then
+            patterns+=(--pattern agent-preflight.pyz)
+          fi
+          gh release download "$tag" --dir "$RUNNER_TEMP/downloads" "${patterns[@]}"
 
       - name: Check out the published tag
         uses: actions/checkout@v4
@@ -55,12 +63,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Rebuild and compare all three files
+      - name: Rebuild and compare every released file
         id: rebuild
         shell: bash
         env:
           PYTHONPATH: src
           TAG: ${{ steps.release.outputs.tag }}
+          WITH_APP: ${{ steps.release.outputs.with_app }}
         run: |
           set -euo pipefail
           revision="$(git rev-parse HEAD)"
@@ -74,9 +83,14 @@ jobs:
           REFERENCE_DATE="$(git log -1 --format=%cs HEAD)"
           python -m agent_preflight inventory --format cyclonedx --reference-date "${REFERENCE_DATE}" src integrations sdks > "${ASSET_DIR}/aibom.cdx.json"
           python -m agent_preflight posture --format markdown --reference-date "${REFERENCE_DATE}" src integrations sdks AGENTS.md SECURITY.md CONTRIBUTING.md .codex .github/workflows > "${ASSET_DIR}/owasp-asi-scorecard.md"
+          files=(aibom.cdx.json owasp-asi-scorecard.md SHA256SUMS.txt)
+          if [[ "$WITH_APP" == true ]]; then
+            python -I -S scripts/build_zipapp.py --output-dir "${ASSET_DIR}"
+            files+=(agent-preflight.pyz)
+          fi
           cd "$ASSET_DIR"
-          sha256sum aibom.cdx.json owasp-asi-scorecard.md > SHA256SUMS.txt
-          for file in aibom.cdx.json owasp-asi-scorecard.md SHA256SUMS.txt; do
+          sha256sum aibom.cdx.json owasp-asi-scorecard.md >> SHA256SUMS.txt
+          for file in "${files[@]}"; do
             cmp "$file" "$RUNNER_TEMP/downloads/$file"
             digest="$(sha256sum "$file" | cut -d' ' -f1)"
             jq -e --arg name "$file" --arg hash "sha256:$digest" \

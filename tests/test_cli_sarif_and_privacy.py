@@ -76,6 +76,8 @@ def test_dogfood_repo_zero_findings_and_zero_network_or_third_party_imports(
 def test_repository_zero_pii_and_zero_machine_path_leaks() -> None:
     roots = [
         REPO_ROOT / "src",
+        REPO_ROOT / "scripts",
+        REPO_ROOT / "docs",
         REPO_ROOT / "tests",
         REPO_ROOT / "benchmarks",
         REPO_ROOT / "integrations",

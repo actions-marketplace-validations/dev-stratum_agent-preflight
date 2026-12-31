@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-preflight"
-version = "0.7.1"
+version = "0.7.2"
 description = "Offline checks for model migrations, MCP settings and coding agents, with SARIF, CycloneDX and GitHub Actions support."
 readme = "README.md"
 license = "MIT"
