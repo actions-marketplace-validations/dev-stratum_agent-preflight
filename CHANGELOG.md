@@ -2,6 +2,22 @@
 
 All notable changes to `agent-preflight` are documented in this file.
 
+## [0.7.2] - 2026-12-31
+
+### Isolated Action and a single-file offline CLI
+
+**Action security update.** Upgrade to `dev-stratum/agent-preflight@v0.7.2` before scanning untrusted checkouts. Earlier versions could load Python modules from the project being checked or inherited search paths. All five commands now use the interpreter from a pinned setup step in isolated mode, with the Action's own source directory. Keep workflow permissions read-only and use a trusted copy of the Action.
+
+Download `agent-preflight.pyz`, check its SHA-256 against `SHA256SUMS.txt`, then run the following command with Python 3.10 or newer.
+
+```sh
+python -I -S agent-preflight.pyz demo
+```
+
+The built-in example previews a text model change and shows why a speech migration still needs review. The demo runs entirely in memory. The download includes the full CLI and works without installing packages.
+
+The release also includes `aibom.cdx.json` and `owasp-asi-scorecard.md`. The release workflow rebuilds all three assets from the tagged source and compares their bytes and checksums.
+
 ## [0.7.1] - 2026-12-30
 
 ### Complete reports for migration reviews

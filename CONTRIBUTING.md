@@ -29,7 +29,9 @@ The [benchmark](benchmarks/evaluate.py) reads source fixtures as data. Never run
 
 ## Verifying a release
 
-After publication, the [release verifier](.github/workflows/verify-release.yml) checks the tag, release status and exact set of three assets. It rebuilds the AI-BOM and scorecard using the tagged commit date, compares all three files byte for byte, and checks both GitHub's digests and `SHA256SUMS.txt`. Rerunning publication leaves an existing release untouched and repeats verification.
+Build the standalone CLI from a trusted checkout with `python -I -S scripts/build_zipapp.py`. Run `python -I -S dist/agent-preflight.pyz doctor` and `python -I -S dist/agent-preflight.pyz demo`. The builder writes a checksum for the app. Review its module list when adding or removing Python files.
+
+Starting with v0.7.2, the [release verifier](.github/workflows/verify-release.yml) expects four assets. It rebuilds the standalone CLI, the AI-BOM and the scorecard, using the tagged commit date for both reports. It compares all four files byte for byte, including the combined `SHA256SUMS.txt`, and checks GitHub's digests. Rerunning publication leaves an existing release untouched and repeats verification.
 
 Run **Verify published release** from Actions on `main` to check the latest stable release and smoke-test its exact commit on macOS. Changes to the release workflows or the shared macOS test on `main` trigger the same read-only check. If a hosted runner never starts, retry the affected job in the original CI run to update that run's status.
 
